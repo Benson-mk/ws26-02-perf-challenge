@@ -11,6 +11,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <type_traits>
 
 #include <cublas_v2.h>
@@ -29,6 +30,20 @@ void check(cublasStatus_t status) {
 
 constexpr int max_bands = 10;
 
+// Capture only the interior diffusion kernels. Copies, initial deposits and
+// the final output depend on the caller's current buffers.
+struct PatchGraph {
+    using Key = std::tuple<double*, double*, int, int, int, int, double>;
+    Key key{};
+    cudaGraphExec_t executable = nullptr;
+
+    void clear() {
+        if (executable) cudaGraphExecDestroy(executable);
+        executable = nullptr;
+    }
+    ~PatchGraph() { clear(); }
+};
+
 // Reuse storage and CUDA handles within one calling thread. Every invocation
 // uploads fresh inputs and writes into new NumPy arrays.
 struct Workspace {
@@ -38,6 +53,10 @@ struct Workspace {
     cudaEvent_t uploaded = nullptr;
     cudaEvent_t begin_copy = nullptr;
     cudaEvent_t end_copy = nullptr;
+    // A small ring covers alternating grid sizes without unbounded growth.
+    static constexpr int graph_capacity = 3 * max_bands;
+    PatchGraph graphs[graph_capacity];
+    int next_graph = 0;
     double download_rate = 0;  // GB/s
     cudaEvent_t finished[max_bands] = {};
     cublasHandle_t blas = nullptr;
@@ -60,6 +79,7 @@ struct Workspace {
 
     void reserve(size_t elements, size_t staging_bytes) {
         if (elements > capacity) {
+            for (auto& graph : graphs) graph.clear();
             check(cudaFree(data));
             data = nullptr;
             capacity = 0;
@@ -1264,6 +1284,51 @@ __global__ void step_patch(const double* __restrict__ in, double* __restrict__ o
     }
 }
 
+// The first band shrinks in height as it consumes the halo. Later bands
+// move their starting offset instead. Both use the same pair of buffers.
+void advance_patches(Workspace& ws, double* input, double* output, int row, int rows,
+                     int width, int steps, double dt) {
+    PatchGraph::Key key{input, output, row, rows, width, steps, dt};
+    for (auto& graph : ws.graphs) {
+        if (graph.executable && graph.key == key) {
+            check(cudaGraphLaunch(graph.executable, ws.compute));
+            return;
+        }
+    }
+
+    auto enqueue = [&](double* current, double* next) {
+        for (int left = steps-4; left > 0; left -= 4) {
+            int offset = row == 0 ? 0 : (row + 2*left)*width;
+            int active = row == 0 ? rows + 2*left : rows;
+            dim3 blocks((width+23)/24, (active+23)/24);
+            step_patch<<<blocks, dim3(32, 8), 0, ws.compute>>>(
+                current+offset, next+offset, active, width, dt);
+            std::swap(current, next);
+        }
+    };
+
+    auto& entry = ws.graphs[ws.next_graph];
+    ws.next_graph = (ws.next_graph + 1) % Workspace::graph_capacity;
+    entry.clear();
+    cudaGraph_t graph = nullptr;
+    check(cudaStreamBeginCapture(ws.compute, cudaStreamCaptureModeThreadLocal));
+    enqueue(input, output);
+    check(cudaStreamEndCapture(ws.compute, &graph));
+    cudaGraphExec_t executable = nullptr;
+    cudaError_t status = cudaGraphInstantiate(&executable, graph, 0);
+    cudaGraphDestroy(graph);
+    if (status == cudaErrorMemoryAllocation) {
+        // Graph storage is optional. The workspace already has both grids.
+        cudaGetLastError();
+        enqueue(input, output);
+        return;
+    }
+    check(status);
+    entry.executable = executable;
+    entry.key = key;
+    check(cudaGraphLaunch(entry.executable, ws.compute));
+}
+
 // Each thread handles one cell in each half of a 32 by 32 patch. The first
 // update uses the global halo. Each further update consumes a cell on each
 // edge. Alternating shared arrays keep the previous step intact for readers.
@@ -1480,19 +1545,22 @@ bool evolve_bands(Workspace& ws, const double* input, double* output, const doub
         seed_band<<<(length+threads-1)/threads, threads, 0, ws.compute>>>(
             grid, deposits, current + start*w, start*w, length, cells, use24);
         int left = steps;
-        while (left > 4) {
-            left -= 4;
-            int offset = band == 0 ? 0 : (row + 2*left)*w;
-            int active = band == 0 && !circular ? rows + 2*left : rows;
-            if (patches) {
-                dim3 blocks((w+23)/24, (active+23)/24);
-                step_patch<<<blocks, dim3(32, 8), 0, ws.compute>>>(
-                    current+offset, next+offset, active, w, dt);
-            } else {
+        if (patches) {
+            advance_patches(ws, current, next, row, rows, w, steps, dt);
+            // Leave exactly one group for finish_band, including a full
+            // group of four when the step count is divisible by four.
+            int groups = (steps-1)/4;
+            if (groups % 2) std::swap(current, next);
+            left -= groups*4;
+        } else {
+            while (left > 4) {
+                left -= 4;
+                int offset = band == 0 ? 0 : (row + 2*left)*w;
+                int active = band == 0 && !circular ? rows + 2*left : rows;
                 advance<4>(ws.compute, current+offset, next+offset, active, w, dt, circular,
                            nullptr, steps*dt <= 6.0);
+                std::swap(current, next);
             }
-            std::swap(current, next);
         }
         current += row*w;
         auto finish_band = [&](auto* result) {
@@ -1571,6 +1639,42 @@ bool evolve_bands(Workspace& ws, const double* input, double* output, const doub
     return true;
 }
 
+// For roughly isotropic particles, exponential weighting shifts the mean
+// by variance * query. The expected squared shift is approximately
+// variance^3 * ||M||_F^2 / d. Leave a margin above the repair floor of four.
+// The estimate only selects a kernel. Both paths retain their error checks.
+bool prefer_double_product(const double* p, int n, int d, double metric_norm2) {
+    constexpr int samples = 128;
+    double sample = 0;
+    for (int i = 0; i < samples; ++i) {
+        int row = (2*i+1)*n / (2*samples);
+        #pragma omp simd reduction(+:sample)
+        for (int j = 0; j < d; ++j) sample += p[row*d+j]*p[row*d+j];
+    }
+    double power = sample / (samples*d);
+    if (power*power*power * metric_norm2 >= 5.0*d) return false;
+
+    // Confirm against the whole matrix to account for shared offsets and
+    // unrepresentative samples. Tensor eligibility limits d to 128.
+    double sum[128] = {};
+    double squares = 0;
+    for (int i = 0; i < n; ++i) {
+        #pragma omp simd reduction(+:squares)
+        for (int j = 0; j < d; ++j) {
+            double value = p[i*d+j];
+            sum[j] += value;
+            squares += value*value;
+        }
+    }
+    double mean2 = 0;
+    for (int j = 0; j < d; ++j) {
+        double mean = sum[j]/n;
+        mean2 += mean*mean;
+    }
+    double variance = (squares/n - mean2)/d;
+    return mean2 + variance*variance*variance * metric_norm2/d < 5.0;
+}
+
 bool run(Workspace& ws, const double* host_p, const double* host_m, const double* host_grid,
          const int64_t* host_coords, double* out, double* host_energy,
          int particles, int d, int h, int w, int steps, double dt, bool pinned, bool allow_fast_path) {
@@ -1606,7 +1710,8 @@ bool run(Workspace& ws, const double* host_p, const double* host_m, const double
     bool stable = !diffuse || (dt > 0.0 && dt <= 0.25 && steps <= 512 && steps*dt <= 6.0);
     bool tensor = allow_fast_path && stable && budget.proportional >= 0.5*deposit_limit &&
                   d >= 44 && d <= 128 && particles >= 768 && particles <= 65536 &&
-                  metric_norm2 >= 0.09*metric && metric_norm2 <= 0.5625*metric;
+                  metric_norm2 >= 0.09*metric && metric_norm2 <= 0.5625*metric &&
+                  !prefer_double_product(host_p, particles, d, metric_norm2);
     int n = tensor ? (particles+127)/128*128 : particles;
     size_t features = size_t(n) * d;
     size_t metric_space = tensor ? (metric+15)/16*16 : metric;

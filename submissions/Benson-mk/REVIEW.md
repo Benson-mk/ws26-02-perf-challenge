@@ -1,13 +1,117 @@
 # LegacyFlow performance review
 
-**The submission candidate is v12 (`24cc6fa`).** It passed all 2,580
-stress cases. The v13 selector helped when many rows needed repair.
-The fastest v14 variants lost accuracy after diffusion, and the guarded
-variants gave little benefit on the ordinary three-solve workloads.
-The official private score is pending.
+**The submission candidate is v15.** It combines the v13 attention
+selector with CUDA Graph replay for long diffusion bands. The comparison
+baseline is v12 (`24cc6fa`).
 
-[v14 experiments](#v14-experiments) · [v13 measurements](#matched-measurements) ·
+[v15 experiments](#v15-experiments) · [v14 experiments](#v14-experiments) ·
+[v13 measurements](#matched-measurements) ·
 [Public timing variability](#public-timing-variability) · [v12 implementation](#v12-implementation-details)
+
+## v15 experiments
+
+The [v13 input estimate](#what-changed-in-v13) helps when the solver would
+otherwise compute attention twice. It scans 128 sample rows, then checks
+the entire particle matrix only for low estimates. That extra read helps
+when the sample is unrepresentative. Correlated inputs can still cause
+the estimate to select a slower kernel. The FP64 and Tensor Core paths
+each apply their own numerical checks.
+
+On eligible long bands, the solver records the interior four-step
+kernels, leaving input copies, deposits, the final group of one to four
+updates and output transfers outside the graph. The key includes both
+device addresses, the band's start and height, width, step count and
+time increment. Workspace growth clears all graphs. Each calling thread
+keeps up to 30, evicting the oldest first. Repeated shapes save launches
+at the cost of graph setup and storage. If instantiation runs out of
+memory the solver launches the same kernels directly.
+
+### Matched V100 PCIe results
+
+Jobs 4060 and 4063 ran on the same 150 W V100 PCIe ×16 with CPUs
+0, 4, 1, 5 and 8 GiB of host memory. I rotated solver order within each
+job and reversed the starting order between jobs. Input hashes matched.
+Each [general suite](#matched-measurements) sums three complete calls
+to `solve` per round, including transfers and synchronization. Each
+scaled case times one call. The rounds cycle three seeds after warmup.
+The table compares medians across both runs. A win means a shorter
+wall time on the same input.
+
+| Workload | v12 ms | v15 ms | Time change | v15 wins |
+| --- | ---: | ---: | ---: | ---: |
+| Primary | 14.8483 | 14.8406 | −0.05% | 32/64 |
+| Larger | 17.9131 | 17.9458 | +0.18% | 34/64 |
+| Primary, new seeds | 14.7895 | 14.7466 | −0.29% | 33/64 |
+| Larger, new seeds | 17.8482 | 17.7661 | −0.46% | 33/64 |
+| Irregular dimensions | 13.3567 | 13.3519 | −0.04% | 34/64 |
+| 1024 × 64, P × 0.8 | 1.5838 | 0.7364 | −53.51% | 24/24 |
+| 6144 × 64, P × 0.8 | 10.2290 | 3.8593 | −62.27% | 24/24 |
+| 8192 × 96, P × 0.7 | 13.4689 | 7.1464 | −46.94% | 24/24 |
+
+The last three distributions deliberately provoke retries. Their
+frequency in the private suite is unknown. General workloads showed
+small changes relative to run-to-run variation. For example, the
+100-step diffusion call took 1.22% less time, while the irregular
+83-step diffusion call took 0.95% more. On PCIe ×4 (4062), all five
+general medians improved by 0.10–1.17% across 32 pairs per suite.
+
+### Public results and verification
+
+I rebuilt both solvers and alternated eight fresh evaluator processes
+per version on each PCIe card. Each process ran one warmup and five
+timed trials. All four public cases passed. The ×16 scores ranged from
+0.68 to 0.94 ms for v12 and 0.70 to 1.01 ms for v15.
+
+| Public benchmark, four CPUs | v12 median ms | v15 median ms |
+| --- | ---: | ---: |
+| PCIe ×16 (4070) | 0.850 | 0.800 |
+| PCIe ×4 (4069) | 1.115 | 1.100 |
+
+The earlier ×16 public subprocesses inherited a single OpenMP CPU
+place and gave medians of 0.820 and 0.835 ms respectively. The main
+paired harness ran with all four CPU places. Jobs 4069 and 4070 also
+regenerated and checked the input hashes for the five suites.
+
+- On PCIe ×4 (4058), v15 passed 2,580 stress solves and another 660
+  calls across 132 conditions, including warmups and repeats. The peak
+  error used 38.38% of the per-element tolerance in that run. All 11
+  retained views and both empty inputs passed.
+- All 540 calls per version passed in each of 4060, 4062 and 4063.
+  The maximum tolerance usage across these jobs was 38.49%.
+- On SXM2 (4059), 24 calls varied inputs, shapes, time increments and
+  step counts, including partial final groups and FP64 retries. Five
+  retained views stayed intact. The clean public build scored 0.93 ms.
+  A build forcing a graph instantiation allocation failure (4061)
+  also passed the 24 calls, retained views and public suite.
+- Job 4071 used a fixed workspace and 12 distinct time increments.
+  At least four bands per increment exceeded the 30-entry cache.
+  All 16 calls passed, including revisits to the first and last
+  increments with new input data. The first output stayed intact.
+
+### Candidate comparisons
+
+I tested the ideas from the [first-place implementation](https://github.com/nooobkevin/ws26-02-perf-challenge/tree/522523f78bbb067875fe9d679ce1034fe00996ce/submissions/nooobkevin)
+against our own solver. The following measurements concern experimental
+builds. All percentages compare medians within a job.
+
+- Graph replay alone reduced Primary time by 1.26% on PCIe ×4 (4044)
+  and 0.25% on ×16 (4046). Allocating a spare pinned grid saved 0.20%
+  on warmed Primary at the cost of extra locked host memory. Its ×16
+  warmup took 265 ms versus 60 ms for v12. The spare variant ran first,
+  so that comparison includes CUDA startup. I kept on-demand allocation.
+- Two rational fits to the reaction term passed 2,580 cases each
+  (4045). Adding the shorter fit to the selector and graphs improved
+  Primary by 0.23% versus v12 but slowed Larger by 0.40% (4056).
+  Changes to band sizing also gave mixed results. I kept v12's
+  reaction calculation and bandwidth-based band selection.
+- I tried dropping one or two of the eight Tensor Core products and
+  charging the omitted terms against the row error estimate. The
+  stricter checks made the two variants 53% and 104% slower on Primary
+  (4053, SXM2). Grouping adjacent rows in registers and packing cold
+  intermediate cells also cost 0.77–1.35% in that screening run.
+  The solver retains FP64 pooling, deposits and cell centers. The
+  [earlier precision experiments](#v14-experiments) explain the
+  cancellation and drift risks of reducing precision further.
 
 ## v14 experiments
 
@@ -94,8 +198,9 @@ captured the trace separately.
 
 For a separate single-solve experiment I replaced the attention input's
 grid with its absolute value and recomputed the reference. The eight-key
-guard saved 9.13–9.30% and won 95/96 pairs. Keeping v12 gives up this
-gain on nonnegative fields and avoids maintaining two pooling kernels.
+guard saved 9.13–9.30% and won 95/96 pairs. Keeping v12's pooling kernel
+gives up this gain on nonnegative fields and avoids maintaining two
+pooling kernels.
 
 ### GPU profile
 
@@ -148,7 +253,7 @@ the same diffusion and transfer code.
 The threshold gives some room above v12's repair floor of 4. The estimate
 can save an expensive retry, at the cost of extra reads and sensitivity
 to the feature distribution. Both paths keep their own accuracy checks.
-The [kernel in this folder](kernel.cu) implements v12.
+The [current kernel](kernel.cu) uses this selector in v15.
 
 ## Matched measurements
 

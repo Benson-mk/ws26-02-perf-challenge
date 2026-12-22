@@ -1,15 +1,15 @@
 # Benson-mk — LegacyFlow
 
-**v12 passed all four public cases.** On a V100 PCIe ×16, the median
-`public_bench` score across ten fresh evaluator processes was **0.82 ms**.
-The official score depends on the private three-workload suite.
+**v15 passed all four public cases.** On a V100 PCIe ×16 with four
+CPUs, the median `public_bench` score across eight fresh processes was
+**0.80 ms** for v15 and **0.85 ms** for v12. The official score uses
+a separate private suite.
 
-I kept v12 (`24cc6fa`) after testing the v13 retry selector and 20 v14
-variants. The selector helped retry-heavy inputs. In v14, four-key FP32
-subtotals cut time on the synthetic Primary suite by 5.40% but failed
-134 additional cases. Both guarded variants passed the expanded checks
-and finished within 0.36% of v12 on Primary in three runs of 32 pairs
-each. [Paired timings and counterexamples](REVIEW.md#v14-experiments)
+v15 selects FP64 attention up front when a retry looks likely and
+replays repeated diffusion kernels with CUDA Graphs. On three synthetic
+workloads designed to trigger retries, median time fell 47–62%. Across five
+general suites, times ranged from 0.46% faster to 0.18% slower.
+[Matched timings and trade-offs](REVIEW.md#v15-experiments)
 
 ## How the solver works
 
@@ -20,7 +20,9 @@ Python entry point uses `ctypes` and returns two FP64 NumPy arrays.
 - **Particle energy** starts with one projection, reducing the work from
   `O(N²D²)` to `O(ND² + N²D)`. Eligible inputs use split FP16 Tensor
   Core products with FP64 score reconstruction, value pooling and
-  normalization. Other sizes use FP64 dot products. The solver recomputes
+  normalization. The solver estimates pooled energy from the input scale
+  and metric. It confirms low estimates against all particles and can
+  select FP64 dot products immediately. The solver recomputes
   sensitive rows before depositing them. A failed range check or more
   than one eighth of the padded rows needing repair triggers a full retry.
 - **Deposits** at repeated coordinates use FP64 atomic adds. With zero
@@ -28,12 +30,14 @@ Python entry point uses `ctypes` and returns two FP64 NumPy arrays.
 - **Diffusion** advances up to four steps per shared-memory patch. The
   solver keeps cell centers in FP64 and uses mixed precision for bounded
   reaction terms. Overlapping bands preserve periodic boundaries.
+  For long bands the solver captures the interior four-step kernels.
+  Each call loads fresh inputs and writes the final group separately.
 - **Transfers** overlap computation using three CUDA streams.
   The solver packs bounded fields and uses measured bandwidth
   to select direct FP64 downloads. It reuses released pinned buffers,
   reads fresh inputs and synchronizes before returning.
 
-## Public results
+## Earlier v12 public results
 
 Each evaluation used one V100 32 GB at 150 W, four vCPUs and 8 GiB of
 host memory. Each process ran one warmup and five distinct timed inputs,
@@ -75,7 +79,9 @@ python3 eval.py --solution submissions/Benson-mk/solution.py --suite public --tr
 ## AI usage and checks
 
 I used OpenAI Codex for development, tuning and verification. I also
-tested optimization suggestions from a Claude review. I checked
+tested optimization suggestions from a Claude review. The use of CUDA
+Graphs and input checks in [nooobkevin's submission](https://github.com/nooobkevin/ws26-02-perf-challenge/tree/522523f78bbb067875fe9d679ce1034fe00996ce/submissions/nooobkevin)
+prompted the v15 experiments. I checked
 the supplied hotspot counterexample, two shared-cell cancellation cases,
 large and tied scores, extreme finite values, periodic band boundaries,
 odd dimensions, long trajectories, zero steps and retained output views.
