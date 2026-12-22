@@ -27,7 +27,7 @@ void check(cublasStatus_t status) {
     if (status != CUBLAS_STATUS_SUCCESS) throw std::runtime_error(cublasGetStatusString(status));
 }
 
-constexpr int max_bands = 6;
+constexpr int max_bands = 10;
 
 // Reuse storage and CUDA handles within one calling thread. Every invocation
 // uploads fresh inputs and writes into new NumPy arrays.
@@ -1171,14 +1171,22 @@ __device__ __forceinline__ float cold_reaction(float x) {
     return 0.1f - __fdividef(0.2f, 1.0f + __expf(-2.0f * x)) + 0.05f * __sinf(x);
 }
 
+template<bool reduce_phase = false>
 __device__ double update(double center, double neighbors, double dt) {
     double lap = neighbors - 4.0 * center;
     float x = float(center);
     double reaction;
-    // Use tanh(x) = 2 / (1 + exp(-2x)) - 1. Large arguments need FP64
-    // to keep the phase of sin(center) when a hot cell starts cooling.
     if (fabs(center) <= 4.0) {
         reaction = cold_reaction(x);
+    } else if (reduce_phase && fabs(center) <= 0x1p16) {
+        // For short trajectories, reduce by the nearest multiple of
+        // 2*pi in FP64 before the FP32 sine. The small exponential
+        // gives tanh(|x|) = 1 - 2*tail/(1+tail) without overflow.
+        double turns = nearbyint(center * 0x1.45f306dc9c883p-3);
+        float phase = float(fma(turns, -0x1.921fb54442d18p+2, center));
+        float tail = __expf(-2.0f * fabsf(x));
+        float damping = 0.1f - __fdividef(0.2f*tail, 1.0f+tail);
+        reaction = 0.05f*__sinf(phase) - copysignf(damping, x);
     } else {
         reaction = 0.05 * sin(center) - 0.1 * tanh(center);
     }
@@ -1211,7 +1219,7 @@ __device__ __forceinline__ void advance_patch(double (&center)[items], Neighbor 
                     float rhs = 0.2f*(neighbors - 4.0f*x) + cold_reaction(x);
                     center[k] += dt * rhs;
                 } else {
-                    center[k] = update(center[k], neighbors, dt);
+                    center[k] = update<true>(center[k], neighbors, dt);
                 }
             }
         }
@@ -1391,26 +1399,46 @@ bool evolve_bands(Workspace& ws, const double* input, double* output, const doub
     auto* device_input = reinterpret_cast<unsigned char*>(grid);
     auto* device_output = reinterpret_cast<unsigned char*>(grid + cells);
     auto* overflow = use24 ? reinterpret_cast<int*>(grid + 2*cells) : nullptr;
+    // Align long bands to the 24 output rows of a patch. More bands
+    // shorten the uncovered tail on slower links but cost extra launches.
+    bool patches = use24 && bands > 1 && steps >= 32 && steps*dt <= 6.0 &&
+                   h + 2*steps <= 24*65535;
+    if (patches) {
+        int count = std::clamp(int(std::ceil(std::sqrt(cells/65536.0))), 4, max_bands);
+        if (ws.download_rate > 0.0 && ws.download_rate < 4.0)
+            count = std::max(count, 8);
+        bands = std::min(count, h/24);
+    }
     bool circular = bands == 1;
     int padding = circular ? 0 : steps;
 
     // Shorter first and last bands reduce idle time at the ends of a long run.
     int edges[max_bands+1] = {};
     int trim = bands >= 5 && steps >= 64 ? 1 : 0;
-    for (int k = 1; k < bands; ++k)
-        edges[k] = int(int64_t(2*k-trim)*h / (2*(bands-trim)));
+    for (int k = 1; k < bands; ++k) {
+        int end = int(int64_t(2*k-trim)*h / (2*(bands-trim)));
+        if (patches) end = (end+12)/24*24;
+        edges[k] = std::clamp(end, edges[k-1]+1, h-(bands-k));
+    }
     edges[bands] = h;
 
     // Estimate bandwidth from real downloads. With a fast link, DMA the
     // final doubles directly into the caller's page-locked output array.
     // Start with direct copies so CPU expansion doesn't depress the
-    // first bandwidth estimate. Measure the last band of the solve.
+    // first bandwidth estimate. Sample the last sufficiently large band.
     int direct_bands = 0;
     if (pinned && (ws.download_rate == 0.0 || ws.download_rate >= 8.0))
         direct_bands = bands;
     else if (pinned && ws.download_rate >= 4.0)
         direct_bands = bands / 2;
     int first_direct = bands - direct_bands;
+    constexpr size_t sample_bytes = 384 << 10;
+    int sample_band = bands - 1;
+    if (patches && ws.download_rate < 8.0) {
+        while (sample_band > first_direct &&
+               size_t(edges[sample_band+1]-edges[sample_band])*w*sizeof(double) < sample_bytes)
+            --sample_band;
+    }
     size_t sample = 0;
     int uploaded = 0;
     for (int band = 0; band < bands; ++band) {
@@ -1456,7 +1484,7 @@ bool evolve_bands(Workspace& ws, const double* input, double* output, const doub
             left -= 4;
             int offset = band == 0 ? 0 : (row + 2*left)*w;
             int active = band == 0 && !circular ? rows + 2*left : rows;
-            if (use24 && !circular && steps >= 32 && steps*dt <= 6.0 && active <= 24*65535) {
+            if (patches) {
                 dim3 blocks((w+23)/24, (active+23)/24);
                 step_patch<<<blocks, dim3(32, 8), 0, ws.compute>>>(
                     current+offset, next+offset, active, w, dt);
@@ -1485,8 +1513,8 @@ bool evolve_bands(Workspace& ws, const double* input, double* output, const doub
         check(cudaStreamWaitEvent(ws.download, ws.finished[band]));
         int count_out = rows*w;
         if (direct) {
-            bool measure = band == bands-1 && ws.download_rate < 8.0 &&
-                           count_out*sizeof(double) >= (384 << 10);
+            bool measure = band == sample_band && ws.download_rate < 8.0 &&
+                           count_out*sizeof(double) >= sample_bytes;
             if (measure) check(cudaEventRecord(ws.begin_copy, ws.download));
             int dest = ((row+padding)*w) % cells;
             int first = std::min(count_out, cells-dest);
@@ -1502,7 +1530,7 @@ bool evolve_bands(Workspace& ws, const double* input, double* output, const doub
         } else {
             int size = bytes*count_out;
             bool measure = !direct_bands && !sample && ws.download_rate < 8.0 &&
-                           size >= (384 << 10);
+                           size_t(size) >= sample_bytes;
             if (measure) check(cudaEventRecord(ws.begin_copy, ws.download));
             check(cudaMemcpyAsync(ws.staging + bytes*row*w, packed, size,
                                   cudaMemcpyDeviceToHost, ws.download));
@@ -1553,7 +1581,7 @@ bool run(Workspace& ws, const double* host_p, const double* host_m, const double
     // steps outside the range used for the compact reaction calculation.
     bool compact = allow_fast_path && diffuse && steps <= 512 && dt > 0.0 && dt <= 0.25 &&
                    h >= 32 && w >= 32 && cells >= 65536;
-    int bands = std::clamp(int((cells + 65535) / 65536), 2, max_bands);
+    int bands = std::clamp(int((cells + 65535) / 65536), 2, 6);
     if (steps > h/5) bands = 1;
     // Four updates give 26 output rows per block. CUDA limits grid.y to 65535.
     if (compact && (h + 2*steps > 26 * 65535 || cells > INT32_MAX/4)) compact = false;
@@ -1577,7 +1605,7 @@ bool run(Workspace& ws, const double* host_p, const double* host_m, const double
     // The same budget also covers small grids and zero updates.
     bool stable = !diffuse || (dt > 0.0 && dt <= 0.25 && steps <= 512 && steps*dt <= 6.0);
     bool tensor = allow_fast_path && stable && budget.proportional >= 0.5*deposit_limit &&
-                  d >= 44 && d <= 128 && particles >= 2048 && particles <= 65536 &&
+                  d >= 44 && d <= 128 && particles >= 768 && particles <= 65536 &&
                   metric_norm2 >= 0.09*metric && metric_norm2 <= 0.5625*metric;
     int n = tensor ? (particles+127)/128*128 : particles;
     size_t features = size_t(n) * d;
@@ -1622,7 +1650,9 @@ bool run(Workspace& ws, const double* host_p, const double* host_m, const double
 
     // Stagger the score strips so the early projections start sooner.
     // Each interior boundary ends at a full 128-row tile.
-    int uploads = tensor ? 4 : (!width && n >= 512 ? 2 : 1);
+    // With few rows the launch overhead dominates the overlap.
+    int uploads = 1;
+    if (!width && particles >= 2048) uploads = tensor ? 4 : 2;
     auto end_of_group = [&](int group) {
         if (group == uploads) return n;
         constexpr int cuts[] = {4, 7, 11};
@@ -1630,8 +1660,13 @@ bool run(Workspace& ws, const double* host_p, const double* host_m, const double
         return tiles * 128;
     };
     int first_upload = end_of_group(1);
-    check(cudaMemcpyAsync(p, host_p, size_t(first_upload)*d*sizeof(double),
+    int copied = std::min(particles, first_upload);
+    check(cudaMemcpyAsync(p, host_p, size_t(copied)*d*sizeof(double),
                           cudaMemcpyHostToDevice, stream));
+    if (copied < first_upload) {
+        check(cudaMemsetAsync(p + size_t(copied)*d, 0,
+                              size_t(first_upload-copied)*d*sizeof(double), stream));
+    }
     check(cudaMemcpyAsync(m, host_m, metric * sizeof(double), cudaMemcpyHostToDevice, stream));
 
     // Use the column-major cuBLAS view of row-major P and M to form Q = P M / sqrt(d).
@@ -1654,7 +1689,8 @@ bool run(Workspace& ws, const double* host_p, const double* host_m, const double
     if (packed) {
         // The first half of the tile holds weights. The second half
         // holds padded features, if needed, and the partial vectors
-        // for every row. At least 1,024 rows fit in the original tile.
+        // for every row. Even 768 rows allow three 96-wide partitions
+        // plus one padded copy of the features.
         int padding = panel != d;
         int capacity = rows / 2 / panel - padding;
         // Limit the cost of the final reduction while filling the SMs.
@@ -1844,8 +1880,8 @@ bool run(Workspace& ws, const double* host_p, const double* host_m, const double
     }
     if (tensor) {
         // Allow at most one eighth of the rows to use individual repair.
-        // Even at 65,536 particles the tile holds at least 1,024 rows.
-        // The ID list and partial vectors together use fewer than 34 rows.
+        // The list uses one row of the score tile. Up to 129 doubles
+        // per block fit in 86 more rows even for 768 particles.
         unsigned blocks = std::max(512u, bounds.repair_limit);
         double* partial = scores + n;
         split_rows<<<blocks, warp*repair_warps, 0, stream>>>(

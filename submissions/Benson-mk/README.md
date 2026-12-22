@@ -8,7 +8,7 @@ Python entry point uses `ctypes` and returns two FP64 NumPy arrays.
 
 - **Particle energy** starts with an FP64 projection, reducing the work
   from `O(N²D²)` to `O(ND² + N²D)`. For moderately scaled inputs
-  with 2,048–65,536 particles and 44–128 features, I split queries and keys
+  with 768–65,536 particles and 44–128 features, I split queries and keys
   into three FP16 parts per value. A 32 × 64 tile uses eight Tensor
   Core products, reconstructs the scores in FP64 and computes row
   weights and sums. I mask padded keys before any reduction. The
@@ -35,22 +35,28 @@ Python entry point uses `ctypes` and returns two FP64 NumPy arrays.
 - **Diffusion** advances up to four steps per patch. Alternating buffers
   carry boundary rows into the next band. I keep centers in FP64 and
   evaluate the compact path's reaction in FP32 up to magnitude four.
-  For short trajectories I also exchange neighbors and compute increments
-  in FP32 inside cold patches, keeping the last group in higher precision.
+  For magnitudes above four and up to 65,536, shared-memory updates
+  reduce the sine argument modulo 2π in FP64 and evaluate the sine
+  and tanh tail in FP32. This can apply to long trajectories and to
+  steps after the first in the final group. For short trajectories I can exchange
+  neighbors and compute increments in FP32 inside cold patches.
   For long bands I load a 32 × 32 patch once for four updates and
-  write its central 24 × 24 cells.
-- **Transfers** use three CUDA streams. On the Tensor Core path I split
-  the particle uploads near 1/4, 7/16 and 11/16 of the rows, score
-  earlier tiles while later ones upload and send coordinates after
-  the features. I return energy during diffusion. On large grids two
-  workers publish packed stripes while the caller submits copies and
-  stencil kernels. Bounded fields use FP32 or a 24-bit representation.
+  write its central 24 × 24 cells. I choose up to ten bands based
+  on grid size and measured download speed, aligning cuts to 24 rows.
+- **Transfers** use three CUDA streams. Below 2,048 particles I upload
+  all feature rows at once and zero any padding on the GPU. For larger
+  Tensor Core products I split uploads near 1/4, 7/16 and 11/16 of
+  the rows, score earlier tiles while later ones upload and send
+  coordinates after the features. I return energy during diffusion.
+  On large grids two workers publish packed stripes while the caller
+  submits copies and stencil kernels. Bounded fields use FP32 or a
+  24-bit representation.
   The measured download rate determines how many bands can return
   directly to a pinned FP64 output. A range failure triggers a
-  full-precision retry. The solver reuses scratch
-  space and up to two released output allocations, with a 256 MiB cap
-  on pinned outputs. Each call reads its inputs and synchronizes before
-  returning.
+  full-precision retry. The solver keeps up to three released output
+  buffers to reuse across grid sizes. It caps pinned outputs at 256 MiB
+  and can release idle buffers before retrying a failed allocation.
+  Each call reads its inputs and synchronizes before returning.
 
 ## Public results
 
@@ -61,12 +67,16 @@ run passed `smoke`, `public_small`, `public_medium` and `public_bench`.
 
 | V100 | PCI bus | Linux CPU and memory placement | Median public_bench |
 | --- | --- | --- | ---: |
-| PCIe ×16 | `0b` | 0, 4, 1, 5, NUMA 0 | 0.85 ms |
-| PCIe ×4 | `0a` | 0, 16, 1, 17, NUMA 0 | 1.11 ms |
-| SXM2 ×8 | `41` | 8, 24, 9, 25, NUMA 1 | 0.88 ms |
-| SXM2 ×8 | `42` | 8, 9, 10, 11, NUMA 1 | 0.90 ms |
+| PCIe ×16 | `0b` | 0, 4, 1, 5, NUMA 0 | 1.38 ms |
+| PCIe ×4 | `0a` | 0, 16, 1, 17, NUMA 0 | 1.06 ms |
+| SXM2 ×8 | `41` | 8, 24, 9, 25, NUMA 1 | 0.83 ms |
+| SXM2 ×8 | `42` | 8, 9, 10, 11, NUMA 1 | 0.89 ms |
 
-The largest public absolute and relative diagnostics were `1.05e-7`
+On the PCIe ×16 setup, I also repeated the public benchmark in ten
+fresh evaluator processes. The median of their five-trial scores was
+0.82 ms. The table shows the individual four-card validation runs.
+
+The largest public absolute and relative diagnostics were `1.89e-6`
 and `5.81e-3`. Every element of both arrays passed the combined
 tolerance. These timings cover the public benchmark.
 

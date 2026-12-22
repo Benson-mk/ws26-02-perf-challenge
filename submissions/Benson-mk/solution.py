@@ -21,13 +21,13 @@ _release.argtypes = [ct.c_void_p, ct.c_size_t]
 _release.restype = None
 
 
-# Retain at most two released buffers. Views keep their ctypes owner alive.
+# Retain at most three released buffers. Views keep their ctypes owner alive.
 # The native allocator caps all pinned output storage at 256 MiB.
-_free_buffers = deque(maxlen=2)
+_free_buffers = deque(maxlen=3)
 
 
 def _empty_grid(grid):
-    if grid.nbytes < (1 << 20):
+    if grid.nbytes < (1 << 20) or grid.nbytes > (256 << 20):
         return np.empty_like(grid), False
     for _ in range(len(_free_buffers)):
         try:
@@ -40,6 +40,12 @@ def _empty_grid(grid):
         _free_buffers.append(raw)
     else:
         pointer = _allocate(grid.nbytes)
+        if not pointer and _free_buffers:
+            # Release incompatible idle allocations before retrying. The
+            # last item in the loop may still have a local reference.
+            raw = None
+            _free_buffers.clear()
+            pointer = _allocate(grid.nbytes)
         if not pointer:
             return np.empty_like(grid), False
         raw = (ct.c_ubyte * grid.nbytes).from_address(pointer)
