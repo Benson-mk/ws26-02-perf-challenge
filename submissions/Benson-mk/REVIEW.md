@@ -1,0 +1,330 @@
+# LegacyFlow performance review
+
+**The submission candidate is v12 (`24cc6fa`).** It passed all 2,580
+stress cases. The v13 selector helped when many rows needed repair.
+The fastest v14 variants lost accuracy after diffusion, and the guarded
+variants gave little benefit on the ordinary three-solve workloads.
+The official private score is pending.
+
+[v14 experiments](#v14-experiments) · [v13 measurements](#matched-measurements) ·
+[Public timing variability](#public-timing-variability) · [v12 implementation](#v12-implementation-details)
+
+## v14 experiments
+
+I compared 20 variants with the same v12 library used in job 3820.
+The target was a repeatable 3–5% reduction on Primary, with both outputs
+within tolerance and no material regression on other suites. Timing used
+one V100 PCIe 32 GB at Gen3 ×16, bus `0b`, 150 W, with four Threadripper
+1950X cores (Linux 0, 4, 1, 5), NUMA 0 and 8 GiB of host memory.
+
+Each comparison used 32 paired rounds after a separate warmup. I rotated
+the order and cycled three input sets, summing three full Python calls
+per round before taking the median. This includes allocation, host work,
+copies, kernels, repairs, retries and synchronization. All 60 four-array
+input hashes matched job 3820 across the five [synthetic suites](#matched-measurements),
+including warmups. Each percentage compares medians within one job.
+Negative values mean less time.
+
+### Precision and performance
+
+The table shows selected variants. The last column counts failed case
+labels once across the stress groups run for each variant. Repeat timings,
+public evaluations and profiling are separate.
+
+| Job | Variant | v12 Primary ms | Variant ms | Time change | Wins | Failed / tested |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 3919 | FP32 subtotals of 16 keys | 14.5198 | 13.2271 | −8.90% | 32/32 | 172 / 2,580 |
+| 3923 | One 8-key subtotal at a time | 14.3969 | 13.3506 | −7.27% | 32/32 | 243 / 2,580 |
+| 3923 | One 4-key subtotal at a time | 14.3969 | 13.6196 | −5.40% | 32/32 | 134 / 2,580 |
+| 3955 | Sampled similarity check, 8 keys | 14.4215 | 13.6976 | −5.02% | 31/32 | 227 / 2,580 |
+| 3930 | 32 × 64 patch, five updates | 14.4251 | 14.6229 | +1.37% | 8/32 | 0 / 1,328 |
+| 3930 | Warp shuffle, four updates | 14.4251 | 14.7593 | +2.32% | 5/32 | 0 / 1,328 |
+| 3943 | FP32 local sum of squared weights | 14.4954 | 14.4026 | −0.64% | 21/32 | 0 / 2,220 |
+
+The original 1,328 stress cases included `coherent-29` and `coherent-53`.
+I added 382 deposit and threshold cases, 510 alignment and score cases,
+and 360 cases varying the angle between adjacent feature rows. I ran
+all four groups for pooling, the first three for score changes and the
+original group for stencil changes. These deliberately difficult inputs
+measure failure modes. Their frequencies depend on the test design.
+
+### Why short FP32 subtotals failed
+
+Each subtotal uses FP32 operands and fused multiply-adds, then contributes
+to an FP64 total. Keeping one subtotal live reduced register spills. The
+four-key version passed all 1,328 original cases, then failed 12 alignment
+cases and 122 angle cases. Two legal one-step inputs illustrate how a
+small energy error can exceed the grid tolerance after diffusion.
+
+- **One deposit cell.** In `aligned-5.0-128-1-256-1.97`, all 1,024 particles
+  write to the same cell. Its neighbor ends near zero. Against the scalar
+  reference, the four-key energy used 9.72% of its tolerance and the grid
+  used 191.50% in all three runs. The v12 and guarded results used at most
+  7.60% on this input (job 3941).
+- **Distinct cells.** In `angled-5.0-128-4-0-1`, four neighbors contribute
+  to a near-zero cell. All 1,024 coordinates are distinct. Adjacent feature
+  pairs have cosine similarity near 0.613, below the 0.7 cutoff. The
+  four-key variant still used 116.00% of the grid tolerance. I bounded the
+  error using the recorded GPU comparison and a separate scalar replay
+  of the same input. The two four-key similarity checks each failed 25 of
+  the 120 angle cases with entirely distinct coordinates.
+
+### Guarded pooling
+
+The conservative versions track deposit concentration and limit mixed
+precision to eligible inputs with at most eight writes per hash bucket.
+For diffusion they also require an initial field minimum of at least
+−0.05 and `steps × dt ≤ 1.5`. A row check allows for operand conversion,
+subtotal rounding, packed weights and propagation. These checks can
+require an extra scan of the grid or send work back to FP64.
+
+| Job | v12 Primary ms | Guarded 4-key ms | Change | Guarded 8-key ms | Change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 3923 | 14.3969 | 14.4217 | +0.17% | 14.4463 | +0.34% |
+| 3970 | 14.4806 | 14.4970 | +0.11% | 14.5015 | +0.14% |
+| 3983 | 14.5996 | 14.6066 | +0.05% | 14.5478 | −0.36% |
+
+Across 96 Primary pairs, the four-key guard won 44 and the eight-key
+guard won 49. Each guard passed 4,230 recorded solves including warmups,
+repeats and 660 calls across 132 additional conditions. Peak tolerance
+usage was 38.38%. Both passed all four public cases in eight fresh
+processes each. Slurm marked jobs 3970 and 3983 failed when profiler
+startup failed **after** timing and public checks completed. Job 3988
+captured the trace separately.
+
+For a separate single-solve experiment I replaced the attention input's
+grid with its absolute value and recomputed the reference. The eight-key
+guard saved 9.13–9.30% and won 95/96 pairs. Keeping v12 gives up this
+gain on nonnegative fields and avoids maintaining two pooling kernels.
+
+### GPU profile
+
+Job 3988 recorded 39 post-warmup ranges. These are kernel times from
+three inputs per configuration. The paired wall times above determine
+the version choice.
+
+- **Pooling.** On the attention input, `pool_values` fell from 2.4103 ms
+  in v12 to 1.8776 and 1.6000 ms with four- and eight-key subtotals.
+  The conservative four-key version chose FP64 on all three ordinary
+  inputs and took 2.4114 ms.
+- **Diffusion.** The five-step patch cut main launches from 184 to 152.
+  Registers allocated per block doubled from 12,288 to 24,576. CUDA's
+  occupancy model gave a ceiling of 50%, down from 62.5% (jobs 3990
+  and 3991). Patch and tail kernels together rose from 4.1318 to 4.4582 ms.
+- **Scores.** FP32 cross-term reconstruction triggered a full retry on
+  all three traced inputs. The squared-weight change was 0.06% slower
+  on new Primary seeds and 1.62% slower on Larger.
+
+### Replaying the evidence
+
+Open `LegacyFlow-review.html` in the separate human-review bundle.
+The v14 tab filters results by workload and stress-test outcome. Export
+the selected rows as CSV to compare job IDs with the underlying logs.
+From `records/LegacyFlow-v14-trials/`
+run `shasum -a 256 -c files.sha256` and `python3 -B audit.py` with NumPy.
+The audit recomputes the timing and error tables from 74,806 logged calls
+across all builds, including failed candidates, warmups and repetitions.
+The experiment README gives the Slurm commands and scalar replay.
+Input regeneration matched on x86-64 with NumPy 2.5.5. The first
+warmup hash differed on arm64 with NumPy 2.5.1.
+
+## What changed in v13
+
+The v13 candidate reduced time by 47–63% on three inputs chosen to
+provoke full retries. On five general suites its change ranged from
+−0.30% to +1.12%. The extra selection logic also cost up to 15.80%
+on fields outside the compact transfer range.
+
+The baseline is v12 at `24cc6fa`. The experimental build labelled
+`verified` in the measurements adds one decision before the Tensor Core
+path. It samples 128 rows of the particle matrix P. For roughly isotropic,
+zero-mean features of variance v, it estimates pooled energy as
+`v³ × ||M||²_F / D`, where D is the feature count and M is the metric.
+An estimate below 5 prompts a full pass over P to account for the mean
+vector and centered variance. If the estimate stays low, the solver
+selects the existing FP64 attention path directly. Both versions use
+the same diffusion and transfer code.
+
+The threshold gives some room above v12's repair floor of 4. The estimate
+can save an expensive retry, at the cost of extra reads and sensitivity
+to the feature distribution. Both paths keep their own accuracy checks.
+The [kernel in this folder](kernel.cu) implements v12.
+
+## Matched measurements
+
+Job 3820 used a Threadripper 1950X on four physical cores (Linux
+0, 4, 1, 5), NUMA node 0 and one V100 PCIe 32 GB at Gen3 ×16, bus
+`0b`, 150 W. The host allocation was 8 GiB. I rotated execution order
+on matched inputs. Each wall time covers the Python call, host work,
+copies, kernels, repairs, retries and synchronization.
+
+| Workload | v12 ms | v13 ms | Time change | v13 wins |
+| --- | ---: | ---: | ---: | ---: |
+| Public benchmark | 0.8200 | 0.8200 | 0.00% | 1/4 |
+| Primary | 14.5200 | 14.5388 | +0.13% | 7/16 |
+| Larger | 17.4706 | 17.4777 | +0.04% | 8/16 |
+| Primary, new seeds | 14.4438 | 14.5501 | +0.74% | 6/16 |
+| Larger, new seeds | 17.5028 | 17.4497 | −0.30% | 9/16 |
+| Irregular dimensions | 13.0139 | 13.1602 | +1.12% | 6/16 |
+| 1024 × 64, P × 0.8 | 1.5302 | 0.6067 | −60.35% | 12/12 |
+| 6144 × 64, P × 0.8 | 10.1230 | 3.7909 | −62.55% | 12/12 |
+| 8192 × 96, P × 0.7 | 13.5414 | 7.1591 | −47.13% | 12/12 |
+
+Time change is `100 × (median(v13) / median(v12) − 1)`. A negative value
+means less time. A win requires a strictly shorter paired time. The public
+row compares four process scores, each the median of five trials rounded
+by the evaluator. The scaled rows each use three input seeds four times.
+
+For the five synthetic suites I added three complete solves within each
+round, then took the median across 16 rounds. Each suite cycles three
+input sets after a separate warmup. Repetition measures runtime variation.
+The first three Primary rounds gave 14.4335 ms for v12 and 14.8630 ms for
+v13 (+2.98%). With the new seeds, the first three gave 14.6963 and
+14.4772 ms (−1.49%). A short run can change the direction of the comparison.
+
+| Suite | Attention | Diffusion | Repeated writes |
+| --- | --- | --- | --- |
+| Primary | 8192 × 96, 512², 12 steps | 512 × 32, 2048², 96 | 6144 × 64, 1024², 48 |
+| Larger | 8192 × 128, 512², 12 | 512 × 32, 2048², 100 | 16384 × 16, 1024², 48 |
+| Irregular | 7333 × 89, 411 × 481, 17 | 769 × 31, 1931 × 1999, 83 | 10241 × 15, 991 × 1003, 59 |
+
+Each cell lists particles × features, grid size and step count.
+
+## Where the selector helps and hurts
+
+I took the median of four pairs per condition. These cases also informed
+the design, so the last pass measures regressions on known inputs.
+
+| Conditions | v13 faster | Over 10% faster | Over 10% slower | Largest slowdown |
+| --- | ---: | ---: | ---: | ---: |
+| 36 scale and shape combinations | 34 | 18 | 0 | 1.43% |
+| 12 deliberately skewed distributions | 8 | 6 | 0 | 4.77% |
+| 84 controlled repair cases | 64 | 59 | 4 | 15.80% |
+
+With 4107 particles and 87 features, sampling alone cost 27.53% when
+the sampled rows were unusually small and 28.70% with a shared feature
+offset. Checking the full matrix reduced those penalties to 4.77% and
+4.09%. All four large repair-case slowdowns involved a grid cell at
+−2.25, which forces a retry after attention. Checking the grid earlier
+reduced the worst slowdown in that group to 4.51%. This extra step
+reduced overlap between packing and GPU work. On the skewed inputs,
+the worst slowdown rose to 15.82%.
+
+## Accuracy
+
+The evaluator requires finite FP64 grid and energy arrays. For each
+element the error budget is `1e-6 + 1e-5 × abs(reference)`. Reported
+usage is the largest absolute error divided by its own element's budget,
+taken over both arrays. A value of 100% is the limit. The large
+comparisons used independent FP64 NumPy calculations, grouping repeated
+rows or exploiting periodicity where applicable. The scalar reference
+also checked the cancellation case described below.
+
+- Job 3819 used the ×4 PCIe card for correctness. Both versions passed
+  1,328 stress solves, 11 retained-view checks and two empty cases each.
+  The peak among the 1,328 was 38.38% for each version. The cases include
+  256 concentrated deposits and 40 long trajectories. The 512-step
+  probes extend beyond the 30-step limit for student counterexamples.
+- Job 3820 checked 960 solves per version on ×16, including warmups
+  and repeats. Peak usage was 10.68%. Each of the four fresh evaluator
+  processes per version also passed all four public cases.
+
+## Earlier V100 experiments
+
+Job 3783 measured each change separately against a v12 Primary median
+of 14.6468 ms over 20 pairs on PCIe ×16. The percentages use that
+job's baseline. Additional stress runs checked the faster variants.
+
+| Experiment | Primary time change | Reason to keep the v12 path |
+| --- | ---: | --- |
+| Store FP32 fields between diffusion passes | −1.406% | 26 of 40 long trajectories exceeded tolerance at 512 steps. |
+| Accumulate 16 keys at a time in FP32 | −8.595% | Two legal counterexamples failed after concentrated deposits. |
+| Compile with `-ftz=true` | +0.661% | Primary and Larger both slowed on new seeds. |
+| Return the first 25%, 50% or 75% of bands in 24 bits | +2.498% to +8.990% | Packing and decoding added work on the fast link. |
+| Expand patches from 32 × 32 to 64 × 64 | +7.405% | More cells per patch produced output, but diffusion took 17.57% longer. |
+
+In `coherent-53`, 1,024 particles deposit into one cell. Rounding
+accumulates before diffusion nearly cancels the adjacent cell. The
+original scalar reference confirmed 106.89% usage for FP32 subtotals.
+Both v12 and the v13 candidate used 17.34% on this case. Protecting
+large weights in FP64 fixed the subtotal experiment but increased
+Primary time by 41% or 121%, depending on the threshold.
+
+Extending the repair limit can avoid a full solve on small matrices.
+For 16,384 particles, 64 features and 8,192 sensitive rows, a blanket
+50% limit increased time from 36.974 to 81.971 ms. v12 retains 12.5%.
+
+## Public timing variability
+
+The [public runs](README.md#public-results) used the same v12 sources
+in separately compiled libraries. Job 3716 measured one five-trial
+median of 1.38 ms. Job 3766 took the median of ten such scores, giving
+0.82 ms. Job 3820 repeated the latter result across four processes.
+
+The evaluator retains previous outputs. Reproducing that lifetime in
+job 3790 showed about 1.87 ms of pinned allocation in each of the first
+two timed calls. The next three calls reused buffers and took about
+0.69 ms each. This explains why one more slow sample can move the
+median. Job 3716 lacks an allocation trace for the fifth trial.
+Registering pre-touched host memory lowered the cost of allocating
+42 MiB from 34.95 to 8.43 ms in a controlled comparison. That build
+also changed repair and early grid checks. Its advantage shrank once
+buffers were reusable.
+
+## v12 implementation details
+
+- **Particle energy** starts with an FP64 projection, reducing the work
+  from `O(N²D²)` to `O(ND² + N²D)`. For moderately scaled inputs
+  with 768–65,536 particles and 44–128 features, I split queries and keys
+  into three FP16 parts per value. A 32 × 64 tile uses eight Tensor
+  Core products, reconstructs the scores in FP64 and computes row
+  weights and sums. I mask padded keys before any reduction. The
+  value product and normalization use FP64. For panels of 48, 64, 80
+  or 96 columns I can store positive weights with seven exponent bits
+  and 25 fraction bits, then decode them in a split FP64 product.
+  I use 128 threads per block for the two narrower panels and 256 for
+  the others. With 64 columns I switch to cuBLAS above 120 blocks of
+  64 padded queries. I estimate the effect of packing error on each
+  energy and check magnitude, concentration and effective key count.
+  I recompute sensitive rows in FP64 before depositing them. Up to
+  32 blocks share the keys of each such row. If more than one eighth
+  of the padded rows need correction, or a range check fails, I repeat
+  the solve in FP64. Poorly conditioned rows can also require competing
+  scores in the original scalar order.
+- **Other widths** use FP64 dot products. A warp or a group of warps
+  can keep narrow features and partial sums on chip. For groups of
+  narrow queries each lane owns one row and shares keys in blocks
+  of 32. Larger products use bounded tiles. The grouped and Tensor
+  Core paths evaluate the exponential with range reduction and an
+  FP64 polynomial.
+- **Deposits** use FP64 atomic adds for repeated coordinates. With zero
+  steps or zero time increment I add energies to a grid copy on the CPU.
+- **Diffusion** advances up to four steps per patch. Alternating buffers
+  carry boundary rows into the next band. I keep centers in FP64 and
+  evaluate the compact path's reaction in FP32 up to magnitude four.
+  For magnitudes above four and up to 65,536, shared-memory updates
+  reduce the sine argument modulo 2π in FP64 and evaluate the sine
+  and tanh tail in FP32. This can apply to long trajectories and to
+  steps after the first in the final group. For short trajectories I can
+  exchange neighbors and compute increments in FP32 inside cold patches.
+  For long bands I load a 32 × 32 patch once for four updates and
+  write its central 24 × 24 cells. I choose up to ten bands based
+  on grid size and measured download speed, aligning cuts to 24 rows.
+- **Transfers** use three CUDA streams. Below 2,048 particles I upload
+  all feature rows at once and zero any padding on the GPU. For larger
+  Tensor Core products I split uploads near 1/4, 7/16 and 11/16 of
+  the rows, score earlier tiles while later ones upload and send
+  coordinates after the features. I return energy during diffusion.
+  On large grids two workers publish packed stripes while the caller
+  submits copies and stencil kernels. Bounded fields use FP32 or a
+  24-bit representation.
+  The measured download rate determines how many bands can return
+  directly to a pinned FP64 output. A range failure triggers a
+  full-precision retry. The solver keeps up to three released output
+  buffers to reuse across grid sizes. It caps pinned outputs at 256 MiB
+  and can release idle buffers before retrying a failed allocation.
+  Each call reads its inputs and synchronizes before returning.
+
+The [public run command](README.md#reproduce-the-public-run) uses the
+same entry point as the evaluator. The review archive includes the
+experimental variants and their timing harnesses.

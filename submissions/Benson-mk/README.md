@@ -1,69 +1,46 @@
 # Benson-mk — LegacyFlow
 
+**v12 passed all four public cases.** On a V100 PCIe ×16, the median
+`public_bench` score across ten fresh evaluator processes was **0.82 ms**.
+The official score depends on the private three-workload suite.
+
+I kept v12 (`24cc6fa`) after testing the v13 retry selector and 20 v14
+variants. The selector helped retry-heavy inputs. In v14, four-key FP32
+subtotals cut time on the synthetic Primary suite by 5.40% but failed
+134 additional cases. Both guarded variants passed the expanded checks
+and finished within 0.36% of v12 on Primary in three runs of 32 pairs
+each. [Paired timings and counterexamples](REVIEW.md#v14-experiments)
+
+## How the solver works
+
 I used `python/3.12-sci` and `cuda/12.4`. The build hook compiles a C++17
 shared library for Volta (`sm_70`) with cuBLAS, OpenMP and AVX2. The
 Python entry point uses `ctypes` and returns two FP64 NumPy arrays.
 
-## Approach
-
-- **Particle energy** starts with an FP64 projection, reducing the work
-  from `O(N²D²)` to `O(ND² + N²D)`. For moderately scaled inputs
-  with 768–65,536 particles and 44–128 features, I split queries and keys
-  into three FP16 parts per value. A 32 × 64 tile uses eight Tensor
-  Core products, reconstructs the scores in FP64 and computes row
-  weights and sums. I mask padded keys before any reduction. The
-  value product and normalization use FP64. For panels of 48, 64, 80
-  or 96 columns I can store positive weights with seven exponent bits
-  and 25 fraction bits, then decode them in a split FP64 product.
-  I use 128 threads per block for the two narrower panels and 256 for
-  the others. With 64 columns I switch to cuBLAS above 120 blocks of
-  64 padded queries. I estimate the effect of packing error on each
-  energy and check magnitude, concentration and effective key count.
-  I recompute sensitive rows in FP64 before depositing them. Up to
-  32 blocks share the keys of each such row. If more than one eighth
-  of the padded rows need correction, or a range check fails, I repeat
-  the solve in FP64. Poorly conditioned rows can also require competing
-  scores in the original scalar order.
-- **Other widths** use FP64 dot products. A warp or a group of warps
-  can keep narrow features and partial sums on chip. For groups of
-  narrow queries each lane owns one row and shares keys in blocks
-  of 32. Larger products use bounded tiles. The grouped and Tensor
-  Core paths evaluate the exponential with range reduction and an
-  FP64 polynomial.
-- **Deposits** use FP64 atomic adds for repeated coordinates. With zero
-  steps or zero time increment I add energies to a grid copy on the CPU.
-- **Diffusion** advances up to four steps per patch. Alternating buffers
-  carry boundary rows into the next band. I keep centers in FP64 and
-  evaluate the compact path's reaction in FP32 up to magnitude four.
-  For magnitudes above four and up to 65,536, shared-memory updates
-  reduce the sine argument modulo 2π in FP64 and evaluate the sine
-  and tanh tail in FP32. This can apply to long trajectories and to
-  steps after the first in the final group. For short trajectories I can exchange
-  neighbors and compute increments in FP32 inside cold patches.
-  For long bands I load a 32 × 32 patch once for four updates and
-  write its central 24 × 24 cells. I choose up to ten bands based
-  on grid size and measured download speed, aligning cuts to 24 rows.
-- **Transfers** use three CUDA streams. Below 2,048 particles I upload
-  all feature rows at once and zero any padding on the GPU. For larger
-  Tensor Core products I split uploads near 1/4, 7/16 and 11/16 of
-  the rows, score earlier tiles while later ones upload and send
-  coordinates after the features. I return energy during diffusion.
-  On large grids two workers publish packed stripes while the caller
-  submits copies and stencil kernels. Bounded fields use FP32 or a
-  24-bit representation.
-  The measured download rate determines how many bands can return
-  directly to a pinned FP64 output. A range failure triggers a
-  full-precision retry. The solver keeps up to three released output
-  buffers to reuse across grid sizes. It caps pinned outputs at 256 MiB
-  and can release idle buffers before retrying a failed allocation.
-  Each call reads its inputs and synchronizes before returning.
+- **Particle energy** starts with one projection, reducing the work from
+  `O(N²D²)` to `O(ND² + N²D)`. Eligible inputs use split FP16 Tensor
+  Core products with FP64 score reconstruction, value pooling and
+  normalization. Other sizes use FP64 dot products. The solver recomputes
+  sensitive rows before depositing them. A failed range check or more
+  than one eighth of the padded rows needing repair triggers a full retry.
+- **Deposits** at repeated coordinates use FP64 atomic adds. With zero
+  steps or a zero time increment, the CPU adds energies to a grid copy.
+- **Diffusion** advances up to four steps per shared-memory patch. The
+  solver keeps cell centers in FP64 and uses mixed precision for bounded
+  reaction terms. Overlapping bands preserve periodic boundaries.
+- **Transfers** overlap computation using three CUDA streams.
+  The solver packs bounded fields and uses measured bandwidth
+  to select direct FP64 downloads. It reuses released pinned buffers,
+  reads fresh inputs and synchronizes before returning.
 
 ## Public results
 
-I ran `eval.py --suite public --trials 5` with one V100 32 GB, four
-vCPUs and 8 GiB of host memory. All four GPUs enforced 150 W. The
-medians include transfers and synchronization after one warmup. Each
-run passed `smoke`, `public_small`, `public_medium` and `public_bench`.
+Each evaluation used one V100 32 GB at 150 W, four vCPUs and 8 GiB of
+host memory. Each process ran one warmup and five distinct timed inputs,
+including transfers and synchronization. All runs passed `smoke`,
+`public_small`, `public_medium` and `public_bench`. The largest public
+absolute and relative diagnostics were `1.89e-6` and `5.81e-3`. Both
+outputs met the per-element tolerance `1e-6 + 1e-5 × abs(reference)`.
 
 | V100 | PCI bus | Linux CPU and memory placement | Median public_bench |
 | --- | --- | --- | ---: |
@@ -72,13 +49,15 @@ run passed `smoke`, `public_small`, `public_medium` and `public_bench`.
 | SXM2 ×8 | `41` | 8, 24, 9, 25, NUMA 1 | 0.83 ms |
 | SXM2 ×8 | `42` | 8, 9, 10, 11, NUMA 1 | 0.89 ms |
 
-On the PCIe ×16 setup, I also repeated the public benchmark in ten
-fresh evaluator processes. The median of their five-trial scores was
-0.82 ms. The table shows the individual four-card validation runs.
+The table shows one validation process per card. The ×16 process took
+2.67, 2.79, 0.69, 0.73 and 1.38 ms. Across ten fresh processes the
+scores ranged from 0.68 to 0.96 ms. Three more batches of four fresh
+processes during v14 testing gave v12 medians of 0.830, 0.825 and
+0.820 ms. The evaluator prints each trial to 0.01 ms. The middle two
+process scores can average to a half-step.
+[Timing variability and output allocation](REVIEW.md#public-timing-variability)
 
-The largest public absolute and relative diagnostics were `1.89e-6`
-and `5.81e-3`. Every element of both arrays passed the combined
-tolerance. These timings cover the public benchmark.
+## Reproduce the public run
 
 I ran from the repository root in a one-GPU Slurm allocation. On this
 cluster the driver exposed just the assigned card. Using its UUID also
@@ -93,9 +72,14 @@ fi
 python3 eval.py --solution submissions/Benson-mk/solution.py --suite public --trials 5
 ```
 
-I used OpenAI Codex for development, tuning and verification. I checked
+## AI usage and checks
+
+I used OpenAI Codex for development, tuning and verification. I also
+tested optimization suggestions from a Claude review. I checked
 the supplied hotspot counterexample, two shared-cell cancellation cases,
 large and tied scores, extreme finite values, periodic band boundaries,
 odd dimensions, long trajectories, zero steps and retained output views.
-I also tested whether rounding in many particle energies can cause a
-neighboring cell to exceed its tolerance after diffusion.
+I checked two additional cancellation cases against the original scalar
+solver. One puts all 1,024 particles in one cell. The other uses 1,024
+distinct cells. In both, small errors in particle energy can add up at
+a neighboring cell whose reference value is close to zero.
