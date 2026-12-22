@@ -6,30 +6,35 @@ Python entry point uses `ctypes` and returns two FP64 NumPy arrays.
 
 ## Approach
 
-- **Attention** starts with the FP64 projection `Q = (P @ M) / sqrt(D)`.
-  This reduces the main calculation from `O(N²D²)` to `O(ND² + N²D)`.
-  For large, aligned inputs, a CUDA kernel computes 64 × 64 tiles of
-  scores, exponentials and row sums in one pass. cuBLAS pools the
-  weighted features. For narrow inputs, a warp processes a single query
-  or a block computes 64 queries using a shared tile of weights. The
-  solver shifts by a row maximum when necessary, normalizes pooled
-  features before squaring them and checks the range of compressed
-  transfers. It recomputes competing scores in scalar order for sensitive rows,
-  accounting for errors that can accumulate at a shared cell.
+- **Attention** projects the features once in FP64, reducing the cost from
+  `O(N²D²)` to `O(ND² + N²D)`. For large aligned inputs with 64 to 128
+  features, I use the row norm and largest component to split each value
+  into three FP16 parts. A 32 × 64 tile uses eight Tensor Core products,
+  keeps the leading and two mixed products separate, then reconstructs
+  the scores in FP64 and computes exponentials and row sums. I measure
+  the packing error and estimate how much it can affect each pooled
+  energy. This estimate, magnitude and concentration checks, and the
+  effective number of keys can trigger a full-precision retry.
+  Other paths use FP64 dot products, including a fused 64 × 64 kernel
+  and a warp or shared tile for narrow features. The grouped and Tensor
+  Core kernels use a range-reduced degree-eight exponential. Pooling and
+  normalization use FP64. For ill-conditioned rows I recompute competing
+  scores in scalar order, allowing for multiple particles hitting one cell.
 - **Deposits** use FP64 atomic additions for duplicate coordinates. With
   zero steps or a zero time increment, the host adds the energies to a
   grid copy.
-- **Diffusion** advances up to four steps per shared-memory patch. Two
-  alternating work arrays carry intermediate boundary rows from one
-  horizontal band to the next. The state and Laplacian stay in FP64.
-  The compact path evaluates the reaction in FP32 for magnitudes up
-  to four and FP64 above that.
-- **Transfers** overlap with computation on three CUDA streams. Bounded
-  fields use FP32 or a 24-bit encoding. On faster links, selected bands
-  return directly as FP64. A range failure triggers a full-precision
-  retry. The solver reuses scratch space and up to two released output
-  allocations, with a 256 MiB cap on pinned outputs. It reads fresh
-  inputs every call and synchronizes before returning.
+- **Diffusion** advances up to four steps per shared-memory patch.
+  Alternating buffers carry boundary rows from one horizontal band to
+  the next. The evolving field and Laplacian stay in FP64. The compact
+  path evaluates the reaction in FP32 for magnitudes up to four and
+  FP64 above that.
+- **Transfers** overlap with computation on three CUDA streams. The
+  Tensor Core path uploads four groups of FP64 features. Bounded fields
+  use FP32 or a 24-bit encoding. I measure download throughput on the
+  final band and use direct FP64 transfers on fast links. A range failure
+  triggers a full-precision retry. The solver reuses scratch space and
+  up to two released output allocations, with a 256 MiB cap on pinned
+  outputs. It reads fresh inputs and synchronizes before returning.
 
 ## Public results
 
@@ -40,10 +45,10 @@ run passed `smoke`, `public_small`, `public_medium` and `public_bench`.
 
 | V100 | PCI bus | Linux CPU and memory placement | Median public_bench |
 | --- | --- | --- | ---: |
-| PCIe ×16 | `0b` | 0, 4, 1, 5, NUMA 0 | 0.89 ms |
-| PCIe ×4 | `0a` | 0, 1, 2, 3, NUMA 0 | 1.02 ms |
-| SXM2 ×8 | `41` | 8, 24, 9, 25, NUMA 1 | 0.85 ms |
-| SXM2 ×8 | `42` | 8, 24, 9, 25, NUMA 1 | 0.89 ms |
+| PCIe ×16 | `0b` | Slurm defaults | 0.95 ms |
+| PCIe ×4 | `0a` | 0, 16, 1, 17, NUMA 0 | 1.15 ms |
+| SXM2 ×8 | `41` | 8, 9, 10, 11, NUMA 1 | 0.94 ms |
+| SXM2 ×8 | `42` | 8, 24, 9, 25, NUMA 1 | 0.90 ms |
 
 The largest public absolute and relative diagnostics were `1.19e-4`
 and `5.81e-3`. Every element of both arrays passed the combined
@@ -66,3 +71,5 @@ I used OpenAI Codex for development, tuning and verification. I checked
 the supplied hotspot counterexample, two shared-cell cancellation cases,
 large and tied scores, extreme finite values, periodic band boundaries,
 odd dimensions, long trajectories, zero steps and retained output views.
+I also tested whether rounding in many particle energies can cause a
+neighboring cell to exceed its tolerance after diffusion.

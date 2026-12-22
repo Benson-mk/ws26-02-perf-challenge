@@ -21,21 +21,24 @@ _release.argtypes = [ct.c_void_p, ct.c_size_t]
 _release.restype = None
 
 
-# Reuse released buffers in order so alternating grid sizes usually get
-# their own storage back. The native allocator caps page-locked outputs at
-# 256 MiB. Views keep their ctypes owner alive. Each solve writes all cells.
+# Retain at most two released buffers. Views keep their ctypes owner alive.
+# The native allocator caps all pinned output storage at 256 MiB.
 _free_buffers = deque(maxlen=2)
 
 
 def _empty_grid(grid):
-    if grid.nbytes < (4 << 20):
+    if grid.nbytes < (1 << 20):
         return np.empty_like(grid), False
-    try:
-        raw = _free_buffers.popleft()
-        while len(raw) < grid.nbytes:
-            del raw
+    for _ in range(len(_free_buffers)):
+        try:
             raw = _free_buffers.popleft()
-    except IndexError:
+        except IndexError:
+            return np.empty_like(grid), False
+        # Leave a large allocation available for the next large field.
+        if grid.nbytes <= len(raw) < 2 * grid.nbytes:
+            break
+        _free_buffers.append(raw)
+    else:
         pointer = _allocate(grid.nbytes)
         if not pointer:
             return np.empty_like(grid), False

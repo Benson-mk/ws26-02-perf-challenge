@@ -12,6 +12,7 @@
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 
 namespace {
 
@@ -152,7 +153,8 @@ __global__ void check_scale(const double* p, int n, int d, double factor,
     if (lane != 0) return;
     if (range_error && norm2 > fast_norm2_limit) atomicExch(range_error, 1);
     // Nonnegative doubles have the same ordering as their unsigned bit patterns.
-    if (norm2 * sqrt(norm2) * factor > limit)
+    double bound = norm2 * sqrt(norm2) * factor;
+    if (bound > limit)
         atomicMax(largest_norm2, static_cast<unsigned long long>(__double_as_longlong(norm2)));
 }
 
@@ -241,7 +243,7 @@ __global__ void refine_pool(const unsigned long long* largest_norm2, double* wei
 // Use an extra pass for a row maximum when needed. At more than 24
 // features the tiled matrix path is faster than two dot products per key.
 int direct_width(const double* p, int n, int d, double metric_norm2, double factor,
-                 double limit, bool& shift) {
+                 double limit, bool& shift, bool& grouped) {
     if (!n || d > warp) return 0;
     double peak = 0;
     for (int i = 0; i < n; ++i) {
@@ -253,9 +255,13 @@ int direct_width(const double* p, int n, int d, double metric_norm2, double fact
         }
         peak = std::max(peak, norm2);
     }
-    if (peak > fast_norm2_limit || peak * std::sqrt(peak) * factor > limit) return 0;
+    if (peak > fast_norm2_limit) return 0;
     shift = peak * std::sqrt(metric_norm2/d) > 300;
     if (shift && d > 24) return 0;
+    bool tiled = !shift && d%8 == 0 && n >= 4096 && n%64 == 0;
+    double error = peak*factor + (tiled ? 4.e-12 : 0.0);
+    if (std::sqrt(peak)*error > limit) return 0;
+    grouped = tiled;
     if (d <= 2) return 2;
     if (d <= 4) return 4;
     return (d + 7) / 8 * 8;
@@ -323,16 +329,42 @@ __global__ void direct_pool(const double* __restrict__ columns, const double* __
     }
 }
 
-// Work on 64 queries and 32 keys at a time. The 128 threads each
-// compute four rows by four columns. The shared weights feed the
+// Both callers ensure |score| <= 300. Reduce to [-log(2)/2, log(2)/2]
+// and evaluate a degree-eight Chebyshev interpolant.
+// On this interval the relative interpolation error is below 2e-12.
+// The narrow path also budgets for rounding and weight normalization.
+__device__ __forceinline__ double bounded_exp(double score) {
+    // Adding 1.5 * 2^52 rounds to an integer in the low word of the
+    // double. The same rounded integer is needed as both int and double.
+    constexpr double bias = 0x1.8p52;
+    double rounded = fma(score, 1.4426950408889634074, bias);
+    double exponent = rounded - bias;
+    double x = fma(-exponent, 0.69314718055994530942, score);
+    x = fma(-exponent, 2.3190468138462995584e-17, x);
+    double scale = __hiloint2double((1023 + __double2loint(rounded)) << 20, 0);
+    double y = 0.000024875772404610983;
+    y = y*x + 0.00019915865162052626;
+    y = y*x + 0.0013888822560623063;
+    y = y*x + 0.008333266101337961;
+    y = y*x + 0.04166666688482424;
+    y = y*x + 0.16666666891028126;
+    y = y*x + 0.49999999999811107;
+    y = y*x + 0.999999999979787;
+    y = y*x + 0.9999999999999996;
+    return scale * y;
+}
+
+// Work on 64 queries and a stripe of 16 or 32 keys. The shared weights feed the
 // feature sums directly, so only O(ND) intermediate storage is needed.
 // Different blocks process disjoint stripes of keys for the same rows.
 template<int width>
 __global__ void grouped_pool(const double* __restrict__ columns, const double* __restrict__ q,
                              double* sums, double* denominators, int n) {
+    constexpr int stripe = width == 16 ? 16 : 32;
+    constexpr int keys_per_lane = stripe/8;
     __shared__ double query[width][65];
-    __shared__ double keys[width][33];
-    __shared__ double weights[32][68];
+    __shared__ double keys[width][stripe+1];
+    __shared__ double weights[stripe][68];
     int start = blockIdx.x * 64;
     int col = threadIdx.x % 8;
     int row = threadIdx.x / 8;
@@ -342,31 +374,31 @@ __global__ void grouped_pool(const double* __restrict__ columns, const double* _
     double pooled[4][width/8] = {};
     double total[4] = {};
     #pragma unroll 1
-    for (int base = blockIdx.y*32; base < n; base += gridDim.y*32) {
+    for (int base = blockIdx.y*stripe; base < n; base += gridDim.y*stripe) {
         __syncthreads();
         #pragma unroll
-        for (int i = threadIdx.x; i < width*32; i += 128)
-            keys[i/32][i%32] = columns[size_t(i/32)*n + base + i%32];
+        for (int i = threadIdx.x; i < width*stripe; i += 128)
+            keys[i/stripe][i%stripe] = columns[size_t(i/stripe)*n + base + i%stripe];
         __syncthreads();
 
-        double scores[4][4] = {};
+        double scores[4][keys_per_lane] = {};
         #pragma unroll
         for (int k = 0; k < width; ++k) {
-            double points[4];
+            double points[keys_per_lane];
             #pragma unroll
-            for (int j = 0; j < 4; ++j) points[j] = keys[k][col+8*j];
+            for (int j = 0; j < keys_per_lane; ++j) points[j] = keys[k][col+8*j];
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 double x = query[k][row+16*i];
                 #pragma unroll
-                for (int j = 0; j < 4; ++j) scores[i][j] += x * points[j];
+                for (int j = 0; j < keys_per_lane; ++j) scores[i][j] += x * points[j];
             }
         }
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                double weight = exp(scores[i][j]);
+            for (int j = 0; j < keys_per_lane; ++j) {
+                double weight = bounded_exp(scores[i][j]);
                 total[i] += weight;
                 weights[col+8*j][row+16*i] = weight;
             }
@@ -374,7 +406,7 @@ __global__ void grouped_pool(const double* __restrict__ columns, const double* _
         __syncthreads();
 
         #pragma unroll
-        for (int j = 0; j < 32; ++j) {
+        for (int j = 0; j < stripe; ++j) {
             double points[width/8];
             #pragma unroll
             for (int k = 0; k < width/8; ++k) points[k] = keys[col+8*k][j];
@@ -430,6 +462,210 @@ __global__ void transpose_tile(const double* input, double* out, int n, int d) {
     for (int k = 0; k < 32; k += 8) {
         if (col+k < d) out[size_t(col+k)*n + row] = tile[threadIdx.x][threadIdx.y+k];
     }
+}
+
+// Aggregates for estimating the effect of packing on each pooled row.
+// The two nonnegative maxima use integer atomics on their FP64 bits.
+struct KeyMaxima {
+    unsigned long long norm2;
+    unsigned long long residual;
+};
+
+struct QueryError {
+    double norm;
+    double residual;
+};
+
+struct TensorChecks {
+    KeyMaxima* keys;
+    QueryError* queries;
+    double* squares;
+    double precision_factor;
+};
+
+// Approximate x by scale * (a + b/1024 + c), with integer a and b
+// and an FP16 residual c. The packing also records the actual error.
+// A warp scales one particle, then the block transposes 16 particles so
+// a warp in tensor_weights can load consecutive rows together.
+template<bool projected>
+__global__ void pack_tensor_rows(const double* matrix, uint2* digits, double* scales,
+                                 int offset, int n, int d, TensorChecks bounds, int* retry) {
+    constexpr int rows = 16;
+    int lane = threadIdx.x % warp;
+    int group = threadIdx.x / warp;
+    int first = offset + blockIdx.x * rows;
+    int row = first + group;
+    __shared__ uint2 tile[3][rows][33];
+    double values[4] = {};
+    if (4*lane < d) {
+        auto* in = reinterpret_cast<const double2*>(matrix + size_t(row)*d + 4*lane);
+        double2 a = in[0], b = in[1];
+        values[0] = a.x;
+        values[1] = a.y;
+        values[2] = b.x;
+        values[3] = b.y;
+    }
+    double peak = 0.0, norm2 = 0.0;
+    #pragma unroll
+    for (double x : values) {
+        peak = fmax(peak, fabs(x));
+        norm2 += x * x;
+    }
+    peak = warp_reduce<true>(peak);
+    norm2 = warp_reduce<false>(norm2);
+    // Reject concentrated or large vectors. Near ties between opposing
+    // directions can magnify a small score error in the pooled vector.
+    bool safe = peak <= (projected ? 4.0 : 6.0) && norm2 <= (projected ? 112.0 : 256.0)
+                && peak*peak <= 0.5*norm2;
+    // The rounded leading vector has norm at most 4090 + sqrt(128)/2
+    // and no component above 2047. Check the second vector in units
+    // of 1/1024. Its integer norm must also be at most 4096, so each
+    // leading or mixed dot has absolute sum at most 4096^2 = 2^24.
+    double scale = safe && peak > 1.e-100 ? fmax(sqrt(norm2)/4090., peak/2047.) : 1.0;
+    double inv = 1.0 / scale;
+    double middle2 = 0.0, error2 = 0.0;
+    #pragma unroll
+    for (double& x : values) x *= inv;
+    #pragma unroll
+    for (int part = 0; part < 3; ++part) {
+        unsigned halves[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            double digit = values[j];
+            if (part == 0) digit = nearbyint(digit);
+            if (part == 1) {
+                digit = nearbyint(digit * 1024.) / 1024.;
+                middle2 += digit * digit;
+            }
+            // Store the already weighted parts together. A common factor
+            // of 16 protects the small residual while keeping leading values
+            // within the FP16 range.
+            __half packed = __float2half_rn(float(digit * 16.));
+            halves[j] = __half_as_ushort(packed);
+            values[j] -= double(__half2float(packed)) / 16.;
+            if (part == 2) error2 += values[j] * values[j];
+        }
+        tile[part][group][lane] = make_uint2(halves[0] | halves[1] << 16,
+                                              halves[2] | halves[3] << 16);
+    }
+    middle2 = warp_reduce<false>(middle2);
+    error2 = warp_reduce<false>(error2);
+    if (lane == 0) {
+        double residual = sqrt(error2) * scale;
+        if (projected) {
+            bounds.queries[row] = {sqrt(norm2), residual};
+        } else {
+            safe &= norm2 * sqrt(norm2) * bounds.precision_factor <= 1.0;
+            atomicMax(&bounds.keys->norm2,
+                      static_cast<unsigned long long>(__double_as_longlong(norm2)));
+            atomicMax(&bounds.keys->residual,
+                      static_cast<unsigned long long>(__double_as_longlong(residual)));
+        }
+        if (!safe || middle2 > 16.) atomicExch(retry, 1);
+        scales[row] = scale / 16.;
+    }
+    __syncthreads();
+    int feature = threadIdx.x / rows;
+    int particle = threadIdx.x % rows;
+    if (4*feature < d) {
+        #pragma unroll
+        for (int part = 0; part < 3; ++part)
+            digits[size_t(3*feature + part)*n + first + particle] = tile[part][particle][feature];
+    }
+}
+
+// The Volta m8n8k4 instruction computes four independent 8x8 products
+// per warp. Keep the eight FP32 accumulator registers in PTX lane order.
+struct TensorTile {
+    float value[8];
+
+    __device__ __forceinline__ void add(uint2 a, uint2 b) {
+        asm volatile(
+            "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+            "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};"
+            : "+f"(value[0]), "+f"(value[1]), "+f"(value[2]), "+f"(value[3]),
+              "+f"(value[4]), "+f"(value[5]), "+f"(value[6]), "+f"(value[7])
+            : "r"(a.x), "r"(a.y), "r"(b.x), "r"(b.y));
+    }
+};
+
+// Keep the three exact products separate. Accumulate the five lower
+// products together, omitting only the product of the two residuals.
+__global__ void tensor_weights(const uint2* __restrict__ queries, const uint2* __restrict__ keys,
+                               const double* __restrict__ query_scale,
+                               const double* __restrict__ key_scale, double* weights,
+                               double* totals, double* squares, int n, int d, int* retry) {
+    int lane = threadIdx.x % warp;
+    int group = threadIdx.x / warp;
+    int first_row = 32*blockIdx.y + 16*(group/2);
+    int first_col = 64*blockIdx.x + 32*(group%2);
+    int input_row = (lane & 3) + ((lane & 16) >> 2);
+    int input_col = input_row + 8*((lane >> 2) & 3);
+    TensorTile high[2] = {}, left[2] = {}, right[2] = {}, low[2] = {};
+    #pragma unroll 2
+    for (int k = 0; k < d/4; ++k) {
+        const uint2* a = queries + size_t(k)*3*n + first_row + input_row;
+        const uint2* b = keys + size_t(k)*3*n + first_col + input_col;
+        uint2 b0 = b[0], b1 = b[n], b2 = b[2*n];
+        #pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            uint2 a0 = a[8*s], a1 = a[8*s+n], a2 = a[8*s+2*n];
+            high[s].add(a0, b0);
+            left[s].add(a0, b1);
+            low[s].add(a2, b1);
+            right[s].add(a1, b0);
+            low[s].add(a1, b2);
+            low[s].add(a0, b2);
+            low[s].add(a1, b1);
+            low[s].add(a2, b0);
+        }
+    }
+
+    // Each lane owns two rows and four columns per 8x8 output.
+    int row0 = first_row + (lane & 1) + ((lane & 16) >> 2);
+    int col0 = first_col + 8*((lane >> 2) & 3) + (lane & 2);
+    double scales[4];
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) scales[j] = key_scale[col0 + (j & 1) + (j & 2)*2];
+    bool unsafe = false;
+    #pragma unroll
+    for (int s = 0; s < 2; ++s) {
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            int row = row0 + 8*s + 2*i;
+            double scale = query_scale[row];
+            double total = 0.0, square = 0.0;
+            #pragma unroll
+            for (int pair = 0; pair < 2; ++pair) {
+                double values[2];
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    int idx = 4*pair + 2*i + j;
+                    double cross = double(left[s].value[idx]) + right[s].value[idx];
+                    double dot = double(high[s].value[idx]) + (cross + low[s].value[idx]);
+                    double score = dot * scale * scales[2*pair+j];
+                    bool safe = fabs(score) <= 60.0;
+                    unsafe |= !safe;
+                    double weight = bounded_exp(safe ? score : 0.0);
+                    values[j] = weight;
+                    total += weight;
+                    square += weight * weight;
+                }
+                auto* dest = weights + size_t(row)*n + col0 + 4*pair;
+                *reinterpret_cast<double2*>(dest) = make_double2(values[0], values[1]);
+            }
+            #pragma unroll
+            for (int shift = 2; shift <= 8; shift *= 2) {
+                total += __shfl_xor_sync(0xffffffff, total, shift);
+                square += __shfl_xor_sync(0xffffffff, square, shift);
+            }
+            if (!(lane & 14)) {
+                atomicAdd(totals + row, total);
+                atomicAdd(squares + row, square);
+            }
+        }
+    }
+    if (__any_sync(0xffffffff, unsafe) && lane == 0) atomicExch(retry, 1);
 }
 
 // Compute a 64 by 64 score tile. Each thread owns four rows and eight
@@ -554,7 +790,7 @@ __global__ void softmax_long(double* scores, double* denominators, int n) {
 }
 
 __global__ void deposit(const double* sums, const int64_t* coords, double* energy,
-                        double* grid, int n, int d, int w) {
+                        double* grid, int n, int d, int w, TensorChecks bounds, int* retry) {
     int row = (blockIdx.x * blockDim.x + threadIdx.x) / warp;
     if (row >= n) return;
     int lane = threadIdx.x % warp;
@@ -567,6 +803,22 @@ __global__ void deposit(const double* sums, const int64_t* coords, double* energ
     }
     norm = warp_reduce<false>(norm);
     if (lane == 0) {
+        if (bounds.keys) {
+            // The reciprocal sum of squared probabilities estimates the
+            // effective number of keys. Retry broad or nearly cancelling rows.
+            double total = energy[row];
+            // A score perturbation changes the pool by its covariance
+            // with the keys. Estimate that change by max key norm times
+            // the score error. Include both packing residuals and a
+            // 1.2e-10 allowance for the lower products and accumulation.
+            QueryError q = bounds.queries[row];
+            double radius = sqrt(__longlong_as_double(bounds.keys->norm2));
+            double key_error = __longlong_as_double(bounds.keys->residual);
+            double score_error = radius * (q.residual + 1.2e-10 * q.norm) + q.norm * key_error;
+            // Squaring doubles the first-order relative error.
+            if (!(norm >= 4.0 && total*total <= 512.0*bounds.squares[row] &&
+                  radius * score_error <= 1.75e-7 * sqrt(norm))) atomicExch(retry, 1);
+        }
         energy[row] = norm;
         if (grid) atomicAdd(grid + coords[2*row] * w + coords[2*row+1], norm);
     }
@@ -747,8 +999,11 @@ bool evolve_bands(Workspace& ws, const double* input, double* output, const doub
     int direct_bands = 0;
     if (pinned && ws.download_rate >= 8.0) direct_bands = bands;
     else if (pinned && ws.download_rate >= 4.0) direct_bands = bands / 3;
+    // The last band's copy is less likely to contend with CPU input
+    // packing. Sample it on first use even when link speed is unknown.
+    if (pinned && ws.download_rate == 0.0) direct_bands = 1;
     int first_direct = bands - direct_bands;
-    int sample = 0;
+    size_t sample = 0;
     int uploaded = 0;
     for (int band = 0; band < bands; ++band) {
         int row = edges[band];
@@ -806,6 +1061,9 @@ bool evolve_bands(Workspace& ws, const double* input, double* output, const doub
         check(cudaStreamWaitEvent(ws.download, ws.finished[band]));
         int count_out = rows*w;
         if (direct) {
+            bool measure = band == bands-1 && ws.download_rate < 8.0 &&
+                           count_out*sizeof(double) >= (384 << 10);
+            if (measure) check(cudaEventRecord(ws.begin_copy, ws.download));
             int dest = ((row+padding)*w) % cells;
             int first = std::min(count_out, cells-dest);
             check(cudaMemcpyAsync(output+dest, full, first*sizeof(double),
@@ -813,9 +1071,14 @@ bool evolve_bands(Workspace& ws, const double* input, double* output, const doub
             if (first < count_out)
                 check(cudaMemcpyAsync(output, full+first, (count_out-first)*sizeof(double),
                                       cudaMemcpyDeviceToHost, ws.download));
+            if (measure) {
+                check(cudaEventRecord(ws.end_copy, ws.download));
+                sample = count_out*sizeof(double);
+            }
         } else {
             int size = bytes*count_out;
-            bool measure = !sample && ws.download_rate < 8.0 && size >= (384 << 10);
+            bool measure = !direct_bands && !sample && ws.download_rate < 8.0 &&
+                           size >= (384 << 10);
             if (measure) check(cudaEventRecord(ws.begin_copy, ws.download));
             check(cudaMemcpyAsync(ws.staging + bytes*row*w, packed, size,
                                   cudaMemcpyDeviceToHost, ws.download));
@@ -886,15 +1149,18 @@ bool run(Workspace& ws, const double* host_p, const double* host_m, const double
     // Limit the score tile to about 512 MiB even for large particle sets.
     int tile_rows = (64 << 20) / std::max(1, n);
     int rows = std::min(n, std::max(1, tile_rows / 128 * 128));
-    bool shift = false;
-    int width = direct_width(host_p, n, d, metric_norm2, factor, budget.absolute, shift);
-    bool grouped = width >= 8 && width == d && !shift && n >= 4096 && n%64 == 0;
+    bool shift = false, grouped = false;
+    int width = direct_width(host_p, n, d, metric_norm2, factor, budget.absolute, shift, grouped);
     // Grouped pooling competes with the fused product at 32 features.
     bool fused = allow_fast_path && !grouped && d >= warp && n >= 2048 && n%128 == 0 &&
                  d%8 == 0 && rows%128 == 0 && n <= 32*65535 && metric_norm2 <= double(d)*d;
     if (fused) width = 0;
+    // Use three digits per feature for regular, moderately scaled inputs.
+    // Check packing error, vector concentration, weight spread and cancellation on the GPU.
+    bool tensor = fused && compact && d >= 64 && d <= 128 && n <= 16384 &&
+                  steps*dt <= 6.0 && metric_norm2 >= 0.09*metric && metric_norm2 <= 0.5625*metric;
     size_t attention = width ? size_t(width)*n : size_t(rows)*n + 1;
-    if (fused) attention += features + 15;
+    if (fused) attention += 15 + (tensor ? 3*features/2 + 5*n : features);
     size_t scratch = std::max(attention, 2*band_size);
     // Pad the overflow flag to keep the score matrix aligned.
     size_t fields = diffuse ? 2*cells : 0;
@@ -911,11 +1177,17 @@ bool run(Workspace& ws, const double* host_p, const double* host_m, const double
     double* next = grid + (diffuse ? cells : 0);
     double* scores = grid + fields;
     cudaStream_t stream = ws.compute;
-    // Split large uploads in roughly a 3:2 ratio, aligned to GEMM tiles.
-    int leading = !width && n >= 512 ? (n/128 * 3/5)*128 : 0;
-    int first_upload = leading ? leading : n;
-    size_t first_size = size_t(first_upload) * d;
-    check(cudaMemcpyAsync(p, host_p, first_size * sizeof(double), cudaMemcpyHostToDevice, stream));
+    // Split uploads so later transfers can overlap earlier score tiles.
+    // Tensor tiles use four groups. The other GEMMs use a roughly 3:2 split.
+    int uploads = tensor ? 4 : (!width && n >= 512 ? 2 : 1);
+    auto end_of_group = [&](int group) {
+        if (group == uploads) return n;
+        int tiles = tensor ? (n/128)*group/uploads : (n/128)*3/5;
+        return tiles * 128;
+    };
+    int first_upload = end_of_group(1);
+    check(cudaMemcpyAsync(p, host_p, size_t(first_upload)*d*sizeof(double),
+                          cudaMemcpyHostToDevice, stream));
     check(cudaMemcpyAsync(m, host_m, metric * sizeof(double), cudaMemcpyHostToDevice, stream));
     if (diffuse) {
         check(cudaMemcpyAsync(coords, host_coords, 2*n*sizeof(int64_t), cudaMemcpyHostToDevice, stream));
@@ -932,20 +1204,41 @@ bool run(Workspace& ws, const double* host_p, const double* host_m, const double
         range_error = reinterpret_cast<int*>(grid + (diffuse ? 2*cells : 0));
         check(cudaMemsetAsync(range_error, 0, sizeof(int), stream));
     }
-    double* pt = fused ? scores + size_t(rows)*n + 16 : nullptr;
+    double* extra = fused ? scores + size_t(rows)*n + 16 : nullptr;
+    TensorChecks bounds{};
+    if (tensor) {
+        // The aligned padding between the score tile and the packed
+        // rows holds the two running maxima across all upload groups.
+        bounds.keys = reinterpret_cast<KeyMaxima*>(scores + size_t(rows)*n);
+        bounds.squares = extra;
+        bounds.queries = reinterpret_cast<QueryError*>(extra + n);
+        bounds.precision_factor = factor / (2.0 * budget.proportional);
+        check(cudaMemsetAsync(bounds.keys, 0, sizeof(KeyMaxima), stream));
+        check(cudaMemsetAsync(bounds.squares, 0, n*sizeof(double), stream));
+    }
+    double* query_scale = tensor ? extra + 3*n : nullptr;
+    double* key_scale = tensor ? query_scale + n : nullptr;
+    auto* query_parts = tensor ? reinterpret_cast<uint2*>(key_scale + n) : nullptr;
+    auto* key_parts = tensor ? query_parts + 3*features/4 : nullptr;
     if (fused) check(cudaMemsetAsync(energy, 0, n*sizeof(double), stream));
     auto project = [&](int offset, int count) {
         const double* part = p + size_t(offset)*d;
-        if (fused) {
+        if (fused && !tensor) {
             // Project straight into feature-major Q, with adjacent particles
             // contiguous. Only the keys need a separate transpose.
             check(cublasDgemm(ws.blas, CUBLAS_OP_T, CUBLAS_OP_T, count, d, d,
                               &scale, part, d, m, d, &zero, q+offset, n));
             dim3 blocks((d+31)/32, count/32);
-            transpose_tile<<<blocks, dim3(32, 8), 0, stream>>>(part, pt+offset, n, d);
+            transpose_tile<<<blocks, dim3(32, 8), 0, stream>>>(part, extra+offset, n, d);
         } else {
             check(cublasDgemm(ws.blas, CUBLAS_OP_N, CUBLAS_OP_N, d, count, d,
                               &scale, m, d, part, d, &zero, q+size_t(offset)*d, d));
+            if (tensor) {
+                pack_tensor_rows<true><<<count/16, 512, 0, stream>>>(
+                    q, query_parts, query_scale, offset, n, d, bounds, range_error);
+                pack_tensor_rows<false><<<count/16, 512, 0, stream>>>(
+                    p, key_parts, key_scale, offset, n, d, bounds, range_error);
+            }
         }
     };
     if (n > 0) project(0, first_upload);
@@ -961,28 +1254,46 @@ bool run(Workspace& ws, const double* host_p, const double* host_m, const double
         }
     } else if (n > 0) {
         auto* largest_norm2 = reinterpret_cast<unsigned long long*>(scores + size_t(rows)*n);
-        check(cudaMemsetAsync(largest_norm2, 0, sizeof(*largest_norm2), stream));
+        if (!tensor) check(cudaMemsetAsync(largest_norm2, 0, sizeof(*largest_norm2), stream));
         auto score = [&](int key, int keys, int query, int queries, double* dest) {
+            if (tensor) {
+                dim3 blocks(keys/64, queries/32);
+                tensor_weights<<<blocks, 128, 0, stream>>>(
+                    query_parts + query, key_parts + key, query_scale + query, key_scale + key,
+                    dest, energy + query, bounds.squares + query, n, d, range_error);
+                return;
+            }
             if (fused) {
                 dim3 blocks(keys/64, queries/64);
                 weighted_product<<<blocks, 128, 0, stream>>>(
-                    q+query, pt+key, dest, energy+query, n, d, range_error);
+                    q+query, extra+key, dest, energy+query, n, d, range_error);
                 return;
             }
             check(cublasDgemm(ws.blas, CUBLAS_OP_T, CUBLAS_OP_N, keys, queries, d,
                               &one, p+size_t(key)*d, d, q+size_t(query)*d, d, &zero, dest, n));
         };
-        if (leading) {
-            // Form the top left rectangle while the remaining particles are in transit.
-            score(0, leading, 0, std::min(rows, leading), scores);
-            check(cudaMemcpyAsync(p+first_size, host_p+first_size, (features-first_size)*sizeof(double),
+        // Complete the upper-left rectangle of available queries and
+        // keys. Each later group adds one column strip and one row strip.
+        int leading = 0;
+        for (int group = 1; group < uploads; ++group) {
+            int current = end_of_group(group);
+            int finish = end_of_group(group + 1);
+            int done = std::min(rows, leading);
+            int added = std::min(rows, current) - done;
+            if (done) score(leading, current-leading, 0, done, scores + leading);
+            if (added) score(0, current, done, added, scores + size_t(done)*n);
+            size_t offset = size_t(current)*d;
+            check(cudaMemcpyAsync(p + offset, host_p + offset, size_t(finish-current)*d*sizeof(double),
                                   cudaMemcpyHostToDevice, ws.upload));
             check(cudaEventRecord(ws.uploaded, ws.upload));
             check(cudaStreamWaitEvent(stream, ws.uploaded));
-            project(leading, n-leading);
+            project(current, finish-current);
+            leading = current;
         }
-        check_scale<<<particle_blocks, threads, 0, stream>>>(
-            p, n, d, factor, budget.absolute, largest_norm2, range_error);
+        if (!tensor) {
+            check_scale<<<particle_blocks, threads, 0, stream>>>(
+                p, n, d, factor, budget.absolute, largest_norm2, range_error);
+        }
         for (int base = 0; base < n; base += rows) {
             int count = std::min(rows, n - base);
             size_t first = size_t(base) * d;
@@ -1008,16 +1319,18 @@ bool run(Workspace& ws, const double* host_p, const double* host_m, const double
             }
             check(cublasDgemm(ws.blas, CUBLAS_OP_N, CUBLAS_OP_N, d, count, n,
                               &one, p, d, scores, n, &zero, sums+first, d));
-            refine_pool<<<count, threads, 0, stream>>>(
-                largest_norm2, scores, sums+first, energy+base, p+first, p, m, n, d,
-                metric_norm2, factor, budget);
+            if (!tensor) {
+                refine_pool<<<count, threads, 0, stream>>>(
+                    largest_norm2, scores, sums+first, energy+base, p+first, p, m, n, d,
+                    metric_norm2, factor, budget);
+            }
         }
     }
 
     if (diffuse) check(cudaStreamWaitEvent(stream, ws.uploaded));
     if (n > 0) {
         deposit<<<particle_blocks, threads, 0, stream>>>(
-            sums, coords, energy, diffuse ? grid : nullptr, n, d, w);
+            sums, coords, energy, diffuse ? grid : nullptr, n, d, w, bounds, range_error);
     }
     if (!diffuse) {
         std::memcpy(out, host_grid, cells * sizeof(double));
@@ -1025,7 +1338,7 @@ bool run(Workspace& ws, const double* host_p, const double* host_m, const double
         evolve_double(stream, host_grid, out, grid, next, h, w, steps, dt);
     } else if (!evolve_bands(ws, host_grid, out, grid, reinterpret_cast<float*>(next),
                              scores, h, w, steps, dt, bands, use24, pinned)) {
-        // Large fields and unsafe unshifted scores require a full-precision retry.
+        // A range or precision check requested a full-precision retry.
         check(cudaStreamSynchronize(stream));
         return false;
     }
