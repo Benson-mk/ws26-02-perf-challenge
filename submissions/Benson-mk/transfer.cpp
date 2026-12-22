@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <immintrin.h>
+#include <omp.h>
 
 namespace {
 
@@ -12,7 +13,7 @@ namespace {
 constexpr double input_limit = 2.0 - 0.5 / input_scale;
 
 bool pack_one(double value, unsigned char* out) {
-    if (std::abs(value) >= input_limit) return false;
+    if (!(std::abs(value) < input_limit)) return false;
     int scaled = int(std::nearbyint(value * input_scale));
     std::memcpy(out, &scaled, 3);
     return true;
@@ -52,18 +53,18 @@ bool pack_grid(const double* input, unsigned char* buffer, int count, bool use24
 
     const __m128i keep = _mm_setr_epi8(0,1,2, 4,5,6, 8,9,10, 12,13,14, -1,-1,-1,-1);
     int invalid = 0;
-    #pragma omp parallel num_threads(4) reduction(|:invalid)
+    #pragma omp parallel if(!omp_in_parallel()) num_threads(4) reduction(|:invalid)
     {
+        __m128i peaks[4] = {};
         #pragma omp for schedule(static) nowait
         for (int i = first; i < end; i += 16) {
             __m128i group[4];
             for (int j = 0; j < 4; ++j) {
                 __m256d x = _mm256_loadu_pd(input+i+4*j);
-                __m256d mag = _mm256_andnot_pd(_mm256_set1_pd(-0.0), x);
-                __m256d bad = _mm256_cmp_pd(mag, _mm256_set1_pd(input_limit), _CMP_GE_OQ);
-                invalid |= _mm256_movemask_pd(bad);
                 __m256d scaled = _mm256_mul_pd(x, _mm256_set1_pd(input_scale));
-                group[j] = _mm_shuffle_epi8(_mm256_cvtpd_epi32(scaled), keep);
+                __m128i packed = _mm256_cvtpd_epi32(scaled);
+                peaks[j] = _mm_max_epu32(peaks[j], _mm_abs_epi32(packed));
+                group[j] = _mm_shuffle_epi8(packed, keep);
             }
             // Join four 12-byte groups into three aligned 16-byte stores.
             auto* out = reinterpret_cast<__m128i*>(buffer+3*i);
@@ -74,6 +75,10 @@ bool pack_grid(const double* input, unsigned char* buffer, int count, bool use24
                                                  _mm_slli_si128(group[3], 4)));
         }
         _mm_sfence();
+        // Reject magnitudes >= 2^23. Unsigned maxima also catch the
+        // INT_MIN result of an invalid or overflowing conversion.
+        for (auto peak : peaks)
+            invalid |= !_mm_testz_si128(peak, _mm_set1_epi32(-8388608));
     }
     for (int i = end; i < count; ++i)
         if (!pack_one(input[i], buffer+3*i)) return false;
@@ -93,7 +98,7 @@ void expand_grid(const unsigned char* buffer, double* output, int count, bool us
     int first = std::min(count, int((-uintptr_t(output) / sizeof(double)) % 4));
     int end = first + std::max(0, (count-first-2)/4) * 4;
     const __m128i expand = _mm_setr_epi8(0,1,2,-1, 3,4,5,-1, 6,7,8,-1, 9,10,11,-1);
-    #pragma omp parallel num_threads(4)
+    #pragma omp parallel if(!omp_in_parallel()) num_threads(4)
     {
         #pragma omp for schedule(static) nowait
         for (int i = first; i < end; i += 4) {

@@ -6,35 +6,51 @@ Python entry point uses `ctypes` and returns two FP64 NumPy arrays.
 
 ## Approach
 
-- **Attention** projects the features once in FP64, reducing the cost from
-  `O(N²D²)` to `O(ND² + N²D)`. For large aligned inputs with 64 to 128
-  features, I use the row norm and largest component to split each value
-  into three FP16 parts. A 32 × 64 tile uses eight Tensor Core products,
-  keeps the leading and two mixed products separate, then reconstructs
-  the scores in FP64 and computes exponentials and row sums. I measure
-  the packing error and estimate how much it can affect each pooled
-  energy. This estimate, magnitude and concentration checks, and the
-  effective number of keys can trigger a full-precision retry.
-  Other paths use FP64 dot products, including a fused 64 × 64 kernel
-  and a warp or shared tile for narrow features. The grouped and Tensor
-  Core kernels use a range-reduced degree-eight exponential. Pooling and
-  normalization use FP64. For ill-conditioned rows I recompute competing
-  scores in scalar order, allowing for multiple particles hitting one cell.
-- **Deposits** use FP64 atomic additions for duplicate coordinates. With
-  zero steps or a zero time increment, the host adds the energies to a
-  grid copy.
-- **Diffusion** advances up to four steps per shared-memory patch.
-  Alternating buffers carry boundary rows from one horizontal band to
-  the next. The evolving field and Laplacian stay in FP64. The compact
-  path evaluates the reaction in FP32 for magnitudes up to four and
-  FP64 above that.
-- **Transfers** overlap with computation on three CUDA streams. The
-  Tensor Core path uploads four groups of FP64 features. Bounded fields
-  use FP32 or a 24-bit encoding. I measure download throughput on the
-  final band and use direct FP64 transfers on fast links. A range failure
-  triggers a full-precision retry. The solver reuses scratch space and
-  up to two released output allocations, with a 256 MiB cap on pinned
-  outputs. It reads fresh inputs and synchronizes before returning.
+- **Particle energy** starts with an FP64 projection, reducing the work
+  from `O(N²D²)` to `O(ND² + N²D)`. For moderately scaled inputs
+  with 2,048–65,536 particles and 44–128 features, I split queries and keys
+  into three FP16 parts per value. A 32 × 64 tile uses eight Tensor
+  Core products, reconstructs the scores in FP64 and computes row
+  weights and sums. I mask padded keys before any reduction. The
+  value product and normalization use FP64. For panels of 48, 64, 80
+  or 96 columns I can store positive weights with seven exponent bits
+  and 25 fraction bits, then decode them in a split FP64 product.
+  I use 128 threads per block for the two narrower panels and 256 for
+  the others. With 64 columns I switch to cuBLAS above 120 blocks of
+  64 padded queries. I estimate the effect of packing error on each
+  energy and check magnitude, concentration and effective key count.
+  I recompute sensitive rows in FP64 before depositing them. Up to
+  32 blocks share the keys of each such row. If more than one eighth
+  of the padded rows need correction, or a range check fails, I repeat
+  the solve in FP64. Poorly conditioned rows can also require competing
+  scores in the original scalar order.
+- **Other widths** use FP64 dot products. A warp or a group of warps
+  can keep narrow features and partial sums on chip. For groups of
+  narrow queries each lane owns one row and shares keys in blocks
+  of 32. Larger products use bounded tiles. The grouped and Tensor
+  Core paths evaluate the exponential with range reduction and an
+  FP64 polynomial.
+- **Deposits** use FP64 atomic adds for repeated coordinates. With zero
+  steps or zero time increment I add energies to a grid copy on the CPU.
+- **Diffusion** advances up to four steps per patch. Alternating buffers
+  carry boundary rows into the next band. I keep centers in FP64 and
+  evaluate the compact path's reaction in FP32 up to magnitude four.
+  For short trajectories I also exchange neighbors and compute increments
+  in FP32 inside cold patches, keeping the last group in higher precision.
+  For long bands I load a 32 × 32 patch once for four updates and
+  write its central 24 × 24 cells.
+- **Transfers** use three CUDA streams. On the Tensor Core path I split
+  the particle uploads near 1/4, 7/16 and 11/16 of the rows, score
+  earlier tiles while later ones upload and send coordinates after
+  the features. I return energy during diffusion. On large grids two
+  workers publish packed stripes while the caller submits copies and
+  stencil kernels. Bounded fields use FP32 or a 24-bit representation.
+  The measured download rate determines how many bands can return
+  directly to a pinned FP64 output. A range failure triggers a
+  full-precision retry. The solver reuses scratch
+  space and up to two released output allocations, with a 256 MiB cap
+  on pinned outputs. Each call reads its inputs and synchronizes before
+  returning.
 
 ## Public results
 
@@ -45,12 +61,12 @@ run passed `smoke`, `public_small`, `public_medium` and `public_bench`.
 
 | V100 | PCI bus | Linux CPU and memory placement | Median public_bench |
 | --- | --- | --- | ---: |
-| PCIe ×16 | `0b` | Slurm defaults | 0.95 ms |
-| PCIe ×4 | `0a` | 0, 16, 1, 17, NUMA 0 | 1.15 ms |
-| SXM2 ×8 | `41` | 8, 9, 10, 11, NUMA 1 | 0.94 ms |
-| SXM2 ×8 | `42` | 8, 24, 9, 25, NUMA 1 | 0.90 ms |
+| PCIe ×16 | `0b` | 0, 4, 1, 5, NUMA 0 | 0.85 ms |
+| PCIe ×4 | `0a` | 0, 16, 1, 17, NUMA 0 | 1.11 ms |
+| SXM2 ×8 | `41` | 8, 24, 9, 25, NUMA 1 | 0.88 ms |
+| SXM2 ×8 | `42` | 8, 9, 10, 11, NUMA 1 | 0.90 ms |
 
-The largest public absolute and relative diagnostics were `1.19e-4`
+The largest public absolute and relative diagnostics were `1.05e-7`
 and `5.81e-3`. Every element of both arrays passed the combined
 tolerance. These timings cover the public benchmark.
 

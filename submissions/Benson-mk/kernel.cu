@@ -6,9 +6,12 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <exception>
+#include <omp.h>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
@@ -117,6 +120,8 @@ __device__ double block_reduce(double value) {
 // If the deposits cancel a field of size A, sum_i ||U_i|| <= sqrt(n*A).
 // Allow for the 2*||U_i|| factor in the energy error. For a larger norm use
 // a relative budget, since all the deposits at a cell are nonnegative.
+constexpr double deposit_limit = 2.5e-7;
+
 struct DepositBudget {
     double absolute;
     double proportional;
@@ -136,7 +141,7 @@ DepositBudget deposit_budget(const int64_t* coords, const double* grid, int n, i
         #pragma omp simd reduction(max:magnitude)
         for (int i = 0; i < h*w; ++i) magnitude = std::max(magnitude, -grid[i]);
     }
-    return {2.5e-7 / std::sqrt(std::max(1, n) * magnitude), 2.5e-7 / magnitude};
+    return {deposit_limit / std::sqrt(std::max(1, n) * magnitude), deposit_limit / magnitude};
 }
 
 __global__ void check_scale(const double* p, int n, int d, double factor,
@@ -238,10 +243,10 @@ __global__ void refine_pool(const unsigned long long* largest_norm2, double* wei
     }
 }
 
-// For narrow features a warp can hold a query and the pooled vector in
-// registers. Check the score bound before using exp(score) directly.
-// Use an extra pass for a row maximum when needed. At more than 24
-// features the tiled matrix path is faster than two dot products per key.
+// Check the score bound before using exp(score) directly. A large
+// range needs a row maximum as well. For that extra pass, use the
+// matrix path above 24 features. Otherwise the grouped kernel can
+// handle up to 32 features without transposing the keys.
 int direct_width(const double* p, int n, int d, double metric_norm2, double factor,
                  double limit, bool& shift, bool& grouped) {
     if (!n || d > warp) return 0;
@@ -258,10 +263,11 @@ int direct_width(const double* p, int n, int d, double metric_norm2, double fact
     if (peak > fast_norm2_limit) return 0;
     shift = peak * std::sqrt(metric_norm2/d) > 300;
     if (shift && d > 24) return 0;
-    bool tiled = !shift && d%8 == 0 && n >= 4096 && n%64 == 0;
+    bool tiled = !shift && n >= 4096 && d > 4;
     double error = peak*factor + (tiled ? 4.e-12 : 0.0);
     if (std::sqrt(peak)*error > limit) return 0;
     grouped = tiled;
+    if (tiled) return (d + 3) / 4 * 4;
     if (d <= 2) return 2;
     if (d <= 4) return 4;
     return (d + 7) / 8 * 8;
@@ -354,95 +360,117 @@ __device__ __forceinline__ double bounded_exp(double score) {
     return scale * y;
 }
 
-// Work on 64 queries and a stripe of 16 or 32 keys. The shared weights feed the
-// feature sums directly, so only O(ND) intermediate storage is needed.
-// Different blocks process disjoint stripes of keys for the same rows.
-template<int width>
-__global__ void grouped_pool(const double* __restrict__ columns, const double* __restrict__ q,
-                             double* sums, double* denominators, int n) {
-    constexpr int stripe = width == 16 ? 16 : 32;
-    constexpr int keys_per_lane = stripe/8;
-    __shared__ double query[width][65];
-    __shared__ double keys[width][stripe+1];
-    __shared__ double weights[stripe][68];
-    int start = blockIdx.x * 64;
-    int col = threadIdx.x % 8;
-    int row = threadIdx.x / 8;
-    for (int i = threadIdx.x; i < 64*width; i += 128)
-        query[i%width][i/width] = q[size_t(start)*width + i];
+// 128 lanes supply one table entry apiece. On the reduced interval
+// [-a, a], absorb the fourth-degree term using its cubic minimax fit.
+// The full input range [-300, 300] is checked in direct_width.
+__device__ __forceinline__ double small_exp(double score, const double* powers) {
+    constexpr double bias = 0x1.8p52;
+    constexpr double step = 0.69314718055994530942 / 128;
+    constexpr double a = step / 2;
+    double rounded = fma(score, 128.0 * 1.4426950408889634074, bias);
+    int whole = __double2loint(rounded);
+    double digit = powers[whole & 127];
+    int high = __double2hiint(digit) + (whole >> 7) * 1048576;
+    double factor = __hiloint2double(high, __double2loint(digit));
+    double x = fma(bias - rounded, step, score);
+    double y = (1.0/6.0)*x + (0.5 + a*a/24);
+    y = y*x + 1.0;
+    y = y*x + (1.0 - (a*a)*(a*a)/192);
+    return factor*y;
+}
 
-    double pooled[4][width/8] = {};
-    double total[4] = {};
+// Each thread owns one query. The block reads 32 keys once and shares
+// them among 128 queries for both the scores and the weighted sums.
+// Each y block accumulates disjoint stripes of the same row.
+template<int width, bool full>
+__global__ void __launch_bounds__(128)
+grouped_pool(const double* __restrict__ p, const double* __restrict__ q,
+             double* sums, double* denominators, int n, int d) {
+    constexpr int workers = 128;
+    constexpr int stripe = 32;
+    __shared__ __align__(16) double keys[stripe][width];
+    __shared__ double powers[workers];
+    int lane = threadIdx.x;
+    int row = blockIdx.x * workers + lane;
+    powers[lane] = exp2(double(lane) / workers);
+    double query[width], pooled[width] = {};
+    if constexpr (full) {
+        #pragma unroll
+        for (int f = 0; f < width; f += 2) {
+            auto pair = *reinterpret_cast<const double2*>(q + size_t(row)*width + f);
+            query[f] = pair.x;
+            query[f+1] = pair.y;
+        }
+    } else {
+        #pragma unroll
+        for (int f = 0; f < width; ++f)
+            query[f] = row < n && f < d ? q[size_t(row)*d + f] : 0.0;
+    }
+
+    double total = 0.0;
     #pragma unroll 1
     for (int base = blockIdx.y*stripe; base < n; base += gridDim.y*stripe) {
-        __syncthreads();
-        #pragma unroll
-        for (int i = threadIdx.x; i < width*stripe; i += 128)
-            keys[i/stripe][i%stripe] = columns[size_t(i/stripe)*n + base + i%stripe];
-        __syncthreads();
-
-        double scores[4][keys_per_lane] = {};
-        #pragma unroll
-        for (int k = 0; k < width; ++k) {
-            double points[keys_per_lane];
+        if constexpr (full) {
             #pragma unroll
-            for (int j = 0; j < keys_per_lane; ++j) points[j] = keys[k][col+8*j];
+            for (int i = lane; i < stripe*width/2; i += workers) {
+                int k = i / (width/2);
+                int f = i % (width/2) * 2;
+                *reinterpret_cast<double2*>(&keys[k][f]) =
+                    *reinterpret_cast<const double2*>(p + size_t(base+k)*width + f);
+            }
+        } else {
             #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                double x = query[k][row+16*i];
+            for (int i = lane; i < stripe*width; i += workers) {
+                int k = i / width;
+                int f = i % width;
+                keys[k][f] = base+k < n && f < d ? p[size_t(base+k)*d + f] : 0.0;
+            }
+        }
+        __syncthreads();
+        #pragma unroll 1
+        for (int j = 0; j < stripe; j += 4) {
+            double score[4] = {};
+            #pragma unroll
+            for (int f = 0; f < width; ++f) {
                 #pragma unroll
-                for (int j = 0; j < keys_per_lane; ++j) scores[i][j] += x * points[j];
+                for (int k = 0; k < 4; ++k) score[k] += query[f] * keys[j+k][f];
             }
-        }
-        #pragma unroll
-        for (int i = 0; i < 4; ++i) {
             #pragma unroll
-            for (int j = 0; j < keys_per_lane; ++j) {
-                double weight = bounded_exp(scores[i][j]);
-                total[i] += weight;
-                weights[col+8*j][row+16*i] = weight;
+            for (int k = 0; k < 4; ++k) {
+                double weight = small_exp(score[k], powers);
+                if (!full && base+j+k >= n) weight = 0.0;
+                total += weight;
+                #pragma unroll
+                for (int f = 0; f < width; ++f) pooled[f] += weight * keys[j+k][f];
             }
         }
         __syncthreads();
-
-        #pragma unroll
-        for (int j = 0; j < stripe; ++j) {
-            double points[width/8];
-            #pragma unroll
-            for (int k = 0; k < width/8; ++k) points[k] = keys[col+8*k][j];
-            #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                double weight = weights[j][row+16*i];
-                #pragma unroll
-                for (int k = 0; k < width/8; ++k) pooled[i][k] += weight * points[k];
-            }
-        }
     }
+    // Spare query threads still participate in both barriers.
+    if (!full && row >= n) return;
+    atomicAdd(denominators + row, total);
     #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        int target = start + row + 16*i;
-        #pragma unroll
-        for (int offset = 4; offset; offset >>= 1)
-            total[i] += __shfl_xor_sync(0xffffffff, total[i], offset, 8);
-        if (col == 0) atomicAdd(denominators + target, total[i]);
-        #pragma unroll
-        for (int k = 0; k < width/8; ++k)
-            atomicAdd(sums + size_t(target)*width + col + 8*k, pooled[i][k]);
-    }
+    for (int f = 0; f < width; ++f)
+        if (full || f < d) atomicAdd(sums + size_t(row)*(full ? width : d) + f, pooled[f]);
 }
 
 template<int width>
-void pool_narrow(cudaStream_t stream, const double* columns, const double* query,
+void pool_narrow(cudaStream_t stream, const double* keys, const double* query,
                  double* sums, double* energy, int n, int d, bool shift, bool grouped) {
     if constexpr (width >= 8) {
         if (grouped) {
-            // Sums and denominators are contiguous. Combine 32 key stripes.
-            check(cudaMemsetAsync(sums, 0, (size_t(n)*width+n)*sizeof(double), stream));
-            grouped_pool<width><<<dim3(n/64, 32), 128, 0, stream>>>(columns, query, sums, energy, n);
+            // Wider rows cost more atomic additions per partition.
+            int parts = width <= 12 ? 48 : (width > 24 ? 16 : 32);
+            dim3 blocks((n+127)/128, parts);
+            check(cudaMemsetAsync(sums, 0, (size_t(n)*d+n)*sizeof(double), stream));
+            if (d == width && n%128 == 0)
+                grouped_pool<width, true><<<blocks, 128, 0, stream>>>(keys, query, sums, energy, n, d);
+            else
+                grouped_pool<width, false><<<blocks, 128, 0, stream>>>(keys, query, sums, energy, n, d);
             return;
         }
     }
-    direct_pool<width><<<(n+3)/4, 4*warp, 0, stream>>>(columns, query, sums, energy, n, d, shift);
+    direct_pool<width><<<(n+3)/4, 4*warp, 0, stream>>>(keys, query, sums, energy, n, d, shift);
 }
 
 // Store adjacent particles next to each other. The fused product processes
@@ -466,9 +494,10 @@ __global__ void transpose_tile(const double* input, double* out, int n, int d) {
 
 // Aggregates for estimating the effect of packing on each pooled row.
 // The two nonnegative maxima use integer atomics on their FP64 bits.
-struct KeyMaxima {
+struct TensorState {
     unsigned long long norm2;
     unsigned long long residual;
+    unsigned repair_count;
 };
 
 struct QueryError {
@@ -477,10 +506,16 @@ struct QueryError {
 };
 
 struct TensorChecks {
-    KeyMaxima* keys;
+    TensorState* state;
     QueryError* queries;
     double* squares;
     double precision_factor;
+    int* repair_rows;
+    unsigned repair_limit;
+    const double* partials;
+    int panel;
+    int stride;
+    int partitions;
 };
 
 // Approximate x by scale * (a + b/1024 + c), with integer a and b
@@ -497,7 +532,12 @@ __global__ void pack_tensor_rows(const double* matrix, uint2* digits, double* sc
     int row = first + group;
     __shared__ uint2 tile[3][rows][33];
     double values[4] = {};
-    if (4*lane < d) {
+    if (d%4) {
+        #pragma unroll
+        // Odd strides can also misalign double2 loads in complete fragments.
+        for (int i = 0; i < 4; ++i)
+            if (4*lane+i < d) values[i] = matrix[size_t(row)*d + 4*lane+i];
+    } else if (4*lane < d) {
         auto* in = reinterpret_cast<const double2*>(matrix + size_t(row)*d + 4*lane);
         double2 a = in[0], b = in[1];
         values[0] = a.x;
@@ -556,9 +596,9 @@ __global__ void pack_tensor_rows(const double* matrix, uint2* digits, double* sc
             bounds.queries[row] = {sqrt(norm2), residual};
         } else {
             safe &= norm2 * sqrt(norm2) * bounds.precision_factor <= 1.0;
-            atomicMax(&bounds.keys->norm2,
+            atomicMax(&bounds.state->norm2,
                       static_cast<unsigned long long>(__double_as_longlong(norm2)));
-            atomicMax(&bounds.keys->residual,
+            atomicMax(&bounds.state->residual,
                       static_cast<unsigned long long>(__double_as_longlong(residual)));
         }
         if (!safe || middle2 > 16.) atomicExch(retry, 1);
@@ -589,12 +629,34 @@ struct TensorTile {
     }
 };
 
+// Keep seven exponent bits and 25 fraction bits for positive weights.
+// On exp([-43,43]) the rounded codes fit and never use the zero reserved
+// for a masked key. The relative rounding error is at most 2^-26.
+__device__ __forceinline__ unsigned encode_weight(double weight) {
+    if (weight == 0.0) return 0;
+    auto bits = static_cast<unsigned long long>(__double_as_longlong(weight));
+    return unsigned((bits + (1ull << 26) - (960ull << 52)) >> 27);
+}
+
+__device__ __forceinline__ double decode_weight(unsigned word) {
+    if (word == 0) return 0.0;
+    return __hiloint2double((word >> 5) + (960 << 20), word << 27);
+}
+
+// Swap the 2- and 4-column bits. Each lane can then store both pairs of
+// a Volta fragment with a single 16-byte store. The inverse is identical.
+__device__ __forceinline__ int weight_column(int col) {
+    return (col & ~6) | ((col & 2) << 1) | ((col & 4) >> 1);
+}
+
 // Keep the three exact products separate. Accumulate the five lower
 // products together, omitting only the product of the two residuals.
+template<bool edges, bool packed>
 __global__ void tensor_weights(const uint2* __restrict__ queries, const uint2* __restrict__ keys,
                                const double* __restrict__ query_scale,
                                const double* __restrict__ key_scale, double* weights,
-                               double* totals, double* squares, int n, int d, int* retry) {
+                               double* totals, double* squares, int n, int d, int* retry,
+                               int valid_keys) {
     int lane = threadIdx.x % warp;
     int group = threadIdx.x / warp;
     int first_row = 32*blockIdx.y + 16*(group/2);
@@ -603,7 +665,7 @@ __global__ void tensor_weights(const uint2* __restrict__ queries, const uint2* _
     int input_col = input_row + 8*((lane >> 2) & 3);
     TensorTile high[2] = {}, left[2] = {}, right[2] = {}, low[2] = {};
     #pragma unroll 2
-    for (int k = 0; k < d/4; ++k) {
+    for (int k = 0; k < (d+3)/4; ++k) {
         const uint2* a = queries + size_t(k)*3*n + first_row + input_row;
         const uint2* b = keys + size_t(k)*3*n + first_col + input_col;
         uint2 b0 = b[0], b1 = b[n], b2 = b[2*n];
@@ -635,6 +697,7 @@ __global__ void tensor_weights(const uint2* __restrict__ queries, const uint2* _
             int row = row0 + 8*s + 2*i;
             double scale = query_scale[row];
             double total = 0.0, square = 0.0;
+            unsigned packet[4];
             #pragma unroll
             for (int pair = 0; pair < 2; ++pair) {
                 double values[2];
@@ -644,15 +707,29 @@ __global__ void tensor_weights(const uint2* __restrict__ queries, const uint2* _
                     double cross = double(left[s].value[idx]) + right[s].value[idx];
                     double dot = double(high[s].value[idx]) + (cross + low[s].value[idx]);
                     double score = dot * scale * scales[2*pair+j];
-                    bool safe = fabs(score) <= 60.0;
+                    bool safe = fabs(score) <= (packed ? 43.0 : 60.0);
                     unsafe |= !safe;
                     double weight = bounded_exp(safe ? score : 0.0);
+                    // Padded keys must contribute to none of the three sums.
+                    if (edges && col0+4*pair+j >= valid_keys) weight = 0.0;
                     values[j] = weight;
                     total += weight;
                     square += weight * weight;
                 }
-                auto* dest = weights + size_t(row)*n + col0 + 4*pair;
-                *reinterpret_cast<double2*>(dest) = make_double2(values[0], values[1]);
+                if constexpr (packed) {
+                    packet[2*pair] = encode_weight(values[0]);
+                    packet[2*pair+1] = encode_weight(values[1]);
+                } else {
+                    auto* dest = weights + size_t(row)*n + col0 + 4*pair;
+                    *reinterpret_cast<double2*>(dest) = make_double2(values[0], values[1]);
+                }
+            }
+            if constexpr (packed) {
+                // Consecutive 64 by 16 panels, with 16 words per row.
+                int col = weight_column(col0);
+                int index = (row/64)*64*n + (col/16)*1024 + (row%64)*16 + col%16;
+                auto* dest = reinterpret_cast<unsigned*>(weights) + index;
+                *reinterpret_cast<uint4*>(dest) = make_uint4(packet[0], packet[1], packet[2], packet[3]);
             }
             #pragma unroll
             for (int shift = 2; shift <= 8; shift *= 2) {
@@ -789,6 +866,83 @@ __global__ void softmax_long(double* scores, double* denominators, int n) {
     if (threadIdx.x == 0) denominators[blockIdx.x] = total;
 }
 
+// A block contracts 64 queries with a contiguous share of the keys.
+// Stage the next 16 keys in registers while using the current shared tile.
+// Narrow panels fit eight query rows per thread. Wider panels use four.
+// The two inputs use the same key order after undoing the column swap.
+template<int width, int block>
+__global__ void __launch_bounds__(block, block == 128 ? 3 : 2)
+pool_values(const unsigned* __restrict__ weights, const double* __restrict__ features,
+            double* __restrict__ output, int n) {
+    constexpr int columns = width / 16;
+    constexpr int lanes = block / 16;
+    constexpr int rows = 64 / lanes;
+    constexpr int loads = width / lanes;
+    __shared__ double a[16][65];
+    __shared__ double b[16][width];
+    int tid = threadIdx.x;
+    int first = blockIdx.x * 64;
+    int x = tid % 16;
+    int y = tid / 16;
+    int panels = n / 16;
+    int begin = panels * blockIdx.y / gridDim.y;
+    int end = panels * (blockIdx.y+1) / gridDim.y;
+    double partial[rows][columns] = {};
+    double next_a[rows], next_b[loads];
+    auto load = [&](int tile) {
+        #pragma unroll
+        for (int i = 0; i < rows; ++i)
+            next_a[i] = decode_weight(weights[first*n + tile*1024 + tid + block*i]);
+        #pragma unroll
+        for (int j = 0; j < loads; ++j)
+            next_b[j] = features[width*16*tile + tid + block*j];
+    };
+    auto stage = [&]() {
+        #pragma unroll
+        for (int i = 0; i < rows; ++i) a[weight_column(x)][y+lanes*i] = next_a[i];
+        #pragma unroll
+        for (int j = 0; j < loads; ++j) {
+            int index = tid + block*j;
+            b[index/width][index%width] = next_b[j];
+        }
+    };
+    load(begin);
+    stage();
+    #pragma unroll 1
+    for (int tile = begin; tile < end; ++tile) {
+        __syncthreads();
+        if (tile+1 < end) load(tile+1);
+        #pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            double left[rows], right[columns];
+            #pragma unroll
+            for (int i = 0; i < rows; ++i) left[i] = a[k][y+lanes*i];
+            #pragma unroll
+            for (int j = 0; j < columns; ++j) right[j] = b[k][x+16*j];
+            #pragma unroll
+            for (int i = 0; i < rows; ++i) {
+                #pragma unroll
+                for (int j = 0; j < columns; ++j) partial[i][j] += left[i] * right[j];
+            }
+        }
+        __syncthreads();
+        if (tile+1 < end) stage();
+    }
+    #pragma unroll
+    for (int i = 0; i < rows; ++i) {
+        int row = blockIdx.y*n + first + y + lanes*i;
+        #pragma unroll
+        for (int j = 0; j < columns; ++j)
+            output[size_t(row)*width + x + 16*j] = partial[i][j];
+    }
+}
+
+__global__ void pad_values(const double* p, double* out, int d, int width) {
+    int row = blockIdx.x * blockDim.y + threadIdx.y;
+    for (int k = threadIdx.x; k < width; k += warp)
+        out[size_t(row)*width+k] = k < d ? p[size_t(row)*d+k] : 0.0;
+}
+
 __global__ void deposit(const double* sums, const int64_t* coords, double* energy,
                         double* grid, int n, int d, int w, TensorChecks bounds, int* retry) {
     int row = (blockIdx.x * blockDim.x + threadIdx.x) / warp;
@@ -798,29 +952,144 @@ __global__ void deposit(const double* sums, const int64_t* coords, double* energ
     double inverse = 1.0 / energy[row];
     double norm = 0;
     for (int i = lane; i < d; i += warp) {
-        double value = sums[size_t(row) * d + i] * inverse;
+        double value = 0.0;
+        if (bounds.partials) {
+            int offset = row * bounds.panel + i;
+            for (int part = 0; part < bounds.partitions; ++part)
+                value += bounds.partials[part * bounds.stride + offset];
+        } else {
+            value = sums[size_t(row)*d + i];
+        }
+        value *= inverse;
         norm += value * value;
     }
     norm = warp_reduce<false>(norm);
     if (lane == 0) {
-        if (bounds.keys) {
+        if (bounds.state) {
             // The reciprocal sum of squared probabilities estimates the
-            // effective number of keys. Retry broad or nearly cancelling rows.
+            // effective number of keys. Repair broad or nearly cancelling rows.
             double total = energy[row];
             // A score perturbation changes the pool by its covariance
             // with the keys. Estimate that change by max key norm times
             // the score error. Include both packing residuals and a
             // 1.2e-10 allowance for the lower products and accumulation.
             QueryError q = bounds.queries[row];
-            double radius = sqrt(__longlong_as_double(bounds.keys->norm2));
-            double key_error = __longlong_as_double(bounds.keys->residual);
+            double radius = sqrt(__longlong_as_double(bounds.state->norm2));
+            double key_error = __longlong_as_double(bounds.state->residual);
             double score_error = radius * (q.residual + 1.2e-10 * q.norm) + q.norm * key_error;
+            // Packed weights perturb only the numerator. Charge the
+            // worst relative rounding error before the key norm factor.
+            if (bounds.partials) score_error += 0x1p-26 + 0x1p-51;
             // Squaring doubles the first-order relative error.
             if (!(norm >= 4.0 && total*total <= 512.0*bounds.squares[row] &&
-                  radius * score_error <= 1.75e-7 * sqrt(norm))) atomicExch(retry, 1);
+                  radius * score_error <= 1.75e-7 * sqrt(norm))) {
+                // Defer the deposit until the original features have been
+                // used to recalculate this row. A full list requests a retry.
+                unsigned slot = atomicAdd(&bounds.state->repair_count, 1u);
+                if (slot < bounds.repair_limit) bounds.repair_rows[slot] = row;
+                else atomicExch(retry, 1);
+                return;
+            }
         }
         energy[row] = norm;
         if (grid) atomicAdd(grid + coords[2*row] * w + coords[2*row+1], norm);
+    }
+}
+
+// Recompute a bounded list of sensitive rows from the original
+// double features, dividing each row's keys among several blocks.
+constexpr unsigned max_segments = 32;
+constexpr int repair_warps = 16;
+
+__global__ void split_rows(const double* __restrict__ p, const double* __restrict__ q,
+                           double* __restrict__ parts, int n, int d, TensorChecks bounds,
+                           int* retry) {
+    constexpr int groups = repair_warps;
+    unsigned count = bounds.state->repair_count;
+    if (!count || count > bounds.repair_limit) return;
+    unsigned segments = min(max_segments, gridDim.x / count);
+    if (blockIdx.x >= count * segments) return;
+    int row = bounds.repair_rows[blockIdx.x / segments];
+    int lane = threadIdx.x % warp;
+    int group = threadIdx.x / warp;
+    int segment = blockIdx.x % segments;
+    double query[4] = {}, sums[4] = {};
+    double denominator = 0.0;
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        int f = warp*k + lane;
+        if (f < d) query[k] = q[size_t(row)*d+f];
+    }
+    for (int j = segment*groups + group; j < n; j += groups*segments) {
+        double key[4] = {};
+        double score = 0.0;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            int f = warp*k + lane;
+            if (f < d) {
+                key[k] = p[size_t(j)*d+f];
+                score += key[k] * query[k];
+            }
+        }
+        score = warp_reduce<false>(score);
+        if (!(fabs(score) <= 61.0)) {
+            if (lane == 0) atomicExch(retry, 1);
+            score = 0.0;
+        }
+        double weight = exp(score);
+        denominator += weight;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) sums[k] += key[k] * weight;
+    }
+    // One vector per key segment, with the denominator after its 128 entries.
+    // Unused columns are zero, even in a partial feature fragment.
+    __shared__ double columns[groups][129];
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) columns[group][warp*k+lane] = sums[k];
+    if (lane == 0) columns[group][128] = denominator;
+    __syncthreads();
+    for (int f = threadIdx.x; f < 129; f += blockDim.x) {
+        double sum = 0.0;
+        #pragma unroll
+        for (int i = 0; i < groups; ++i) sum += columns[i][f];
+        parts[129*blockIdx.x+f] = sum;
+    }
+}
+
+// One warp combines the segments of a row before its only deposit.
+__global__ void finish_rows(const double* __restrict__ parts, const int64_t* coords,
+                            double* energy, double* grid, int w, TensorChecks bounds,
+                            unsigned blocks, double factor,
+                            DepositBudget budget, int* retry) {
+    unsigned slot = (blockIdx.x*blockDim.x+threadIdx.x) / warp;
+    unsigned count = bounds.state->repair_count;
+    if (slot >= count || count > bounds.repair_limit) return;
+    unsigned segments = min(max_segments, blocks / count);
+    int row = bounds.repair_rows[slot];
+    int lane = threadIdx.x % warp;
+    double sums[4] = {};
+    double total = 0.0;
+    for (unsigned k = 0; k < segments; ++k) {
+        auto* part = parts + 129*(slot*segments+k);
+        total += part[128];
+        #pragma unroll
+        for (int f = 0; f < 4; ++f) sums[f] += part[warp*f+lane];
+    }
+    double norm = 0.0;
+    double inverse = 1.0 / total;
+    #pragma unroll
+    for (double x : sums) {
+        double value = x * inverse;
+        norm += value * value;
+    }
+    norm = warp_reduce<false>(norm);
+    if (lane == 0) {
+        // A small pooled vector can still need scalar-order refinement.
+        double r2 = __longlong_as_double(bounds.state->norm2);
+        if (!(r2*sqrt(r2)*factor <= fmax(budget.absolute, budget.proportional*sqrt(norm))))
+            atomicExch(retry, 1);
+        energy[row] = norm;
+        if (grid) atomicAdd(grid + coords[2*row]*w + coords[2*row+1], norm);
     }
 }
 
@@ -898,6 +1167,10 @@ __device__ void write_cell(double* output, int i, double value, int*) {
     output[i] = value;
 }
 
+__device__ __forceinline__ float cold_reaction(float x) {
+    return 0.1f - __fdividef(0.2f, 1.0f + __expf(-2.0f * x)) + 0.05f * __sinf(x);
+}
+
 __device__ double update(double center, double neighbors, double dt) {
     double lap = neighbors - 4.0 * center;
     float x = float(center);
@@ -905,11 +1178,82 @@ __device__ double update(double center, double neighbors, double dt) {
     // Use tanh(x) = 2 / (1 + exp(-2x)) - 1. Large arguments need FP64
     // to keep the phase of sin(center) when a hot cell starts cooling.
     if (fabs(center) <= 4.0) {
-        reaction = 0.1f - __fdividef(0.2f, 1.0f + __expf(-2.0f * x)) + 0.05f * __sinf(x);
+        reaction = cold_reaction(x);
     } else {
         reaction = 0.05 * sin(center) - 0.1 * tanh(center);
     }
     return center + dt * (0.2 * lap + reaction);
+}
+
+// Each center stays in FP64 registers. In a cold patch, round just
+// the neighbor exchange and the right-hand side to FP32. Their errors
+// enter the center through an increment multiplied by dt.
+template<int updates, bool ready, int items, class Neighbor>
+__device__ __forceinline__ void advance_patch(double (&center)[items], Neighbor (*tile)[32][32],
+                                              int u, int v, double dt) {
+    constexpr int span = 32 / items;
+    #pragma unroll
+    for (int t = 1; t <= updates; ++t) {
+        auto& previous = tile[(t-1)%2];
+        if (!ready || t != 1) {
+            #pragma unroll
+            for (int k = 0; k < items; ++k) previous[v+k*span][u] = Neighbor(center[k]);
+            __syncthreads();
+        }
+        #pragma unroll
+        for (int k = 0; k < items; ++k) {
+            int row = v + k*span;
+            if (u >= t && u < 32-t && row >= t && row < 32-t) {
+                Neighbor neighbors = previous[row-1][u] + previous[row+1][u]
+                                   + previous[row][u-1] + previous[row][u+1];
+                if constexpr (std::is_same_v<Neighbor, float>) {
+                    float x = float(center[k]);
+                    float rhs = 0.2f*(neighbors - 4.0f*x) + cold_reaction(x);
+                    center[k] += dt * rhs;
+                } else {
+                    center[k] = update(center[k], neighbors, dt);
+                }
+            }
+        }
+    }
+}
+
+// In a long band, read each cell of a 32 by 32 patch once and
+// perform four updates locally. This leaves 24 by 24 useful cells.
+// The first FP32 exchange shares a barrier with the cold-patch vote.
+// A hot block takes all four exchanges through the FP64 tile.
+__global__ void step_patch(const double* __restrict__ in, double* __restrict__ out,
+                           int rows, int w, double dt) {
+    __shared__ union {
+        double exact[2][32][32];
+        float light[2][32][32];
+    } tile;
+    int u = threadIdx.x, v = threadIdx.y;
+    int x = int(blockIdx.x)*24 + u - 4;
+    int col = x < 0 ? x+w : (x >= w ? x-w : x);
+    int first = int(blockIdx.y)*24;
+    double center[4];
+    bool hot = false;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int row = min(first + v + 8*i, rows+7);
+        center[i] = in[row*w + col];
+        hot |= fabs(center[i]) > 3.95;
+        tile.light[0][v+8*i][u] = float(center[i]);
+    }
+    if (__syncthreads_or(hot))
+        advance_patch<4, false>(center, tile.exact, u, v, dt);
+    else
+        advance_patch<4, true>(center, tile.light, u, v, dt);
+
+    if (u < 4 || u >= 28 || x >= w) return;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int local = v + 8*i;
+        int row = first + local - 4;
+        if (local >= 4 && local < 28 && row < rows)
+            out[row*w + x] = center[i];
+    }
 }
 
 // Each thread handles one cell in each half of a 32 by 32 patch. The first
@@ -917,7 +1261,7 @@ __device__ double update(double center, double neighbors, double dt) {
 // edge. Alternating shared arrays keep the previous step intact for readers.
 template<int rounds, class Result>
 __global__ void step_band(const double* __restrict__ in, Result* __restrict__ out,
-                          int rows, int w, double dt, bool circular, int* overflow) {
+                          int rows, int w, double dt, bool circular, int* overflow, bool mixed) {
     constexpr int halo = rounds - 1;
     constexpr int side = 32 - 2*halo;
     int u = threadIdx.x, v = threadIdx.y;
@@ -939,22 +1283,20 @@ __global__ void step_band(const double* __restrict__ in, Result* __restrict__ ou
     }
 
     if constexpr (rounds > 1) {
-        __shared__ double tile[rounds == 2 ? 1 : 2][32][32];
-        #pragma unroll
-        for (int t = 1; t < rounds; ++t) {
-            auto& previous = tile[(t-1)%2];
-            previous[v][u] = center[0];
-            previous[v+16][u] = center[1];
-            __syncthreads();
-            #pragma unroll
-            for (int k = 0; k < 2; ++k) {
-                int row = v + k*16;
-                if (u >= t && u < 32-t && row >= t && row < 32-t) {
-                    double neighbors = previous[row-1][u] + previous[row+1][u]
-                                     + previous[row][u-1] + previous[row][u+1];
-                    center[k] = update(center[k], neighbors, dt);
-                }
-            }
+        __shared__ union {
+            double exact[rounds == 2 ? 1 : 2][32][32];
+            float light[2][32][32];
+        } tile;
+        // A block vote keeps every barrier uniform. On the compact
+        // path dt <= 0.25, so a cold patch stays in the cold interval.
+        if constexpr (rounds == 4) {
+            bool hot = fmax(fabs(center[0]), fabs(center[1])) > 3.95;
+            if (mixed && !__syncthreads_or(hot))
+                advance_patch<rounds-1, false>(center, tile.light, u, v, dt);
+            else
+                advance_patch<rounds-1, false>(center, tile.exact, u, v, dt);
+        } else {
+            advance_patch<rounds-1, false>(center, tile.exact, u, v, dt);
         }
     }
 
@@ -970,15 +1312,80 @@ __global__ void step_band(const double* __restrict__ in, Result* __restrict__ ou
 
 template<int rounds, class Result>
 void advance(cudaStream_t stream, const double* in, Result* out, int rows, int w, double dt,
-             bool circular, int* overflow = nullptr) {
+             bool circular, int* overflow = nullptr, bool mixed = false) {
     constexpr int side = 32 - 2*(rounds-1);
     dim3 blocks((w+side-1)/side, (rows+side-1)/side);
-    step_band<rounds><<<blocks, dim3(32, 16), 0, stream>>>(in, out, rows, w, dt, circular, overflow);
+    step_band<rounds><<<blocks, dim3(32, 16), 0, stream>>>(
+        in, out, rows, w, dt, circular, overflow, mixed);
+}
+
+// The CUDA caller consumes one prefix at a time. Each of the other
+// OpenMP threads packs its own 16K cells per stripe, fences the streaming
+// stores inside pack_grid and publishes its prefix. No worker waits for
+// the caller, so a range failure or an exception can safely join the team.
+struct GridPacker {
+    struct alignas(64) Progress {
+        std::atomic<int> ready{0};
+    };
+    Progress progress[2];
+    int producers = 0;
+
+    void pack(const double* input, unsigned char* output, int cells, int worker, int team) {
+        constexpr int chunk = 1 << 14;
+        for (int offset = 0; offset < cells; offset += team*chunk) {
+            int first = offset + worker*chunk;
+            int length = std::min(chunk, cells - first);
+            if (length > 0 && !pack_grid(input + first, output + 3*first, length, true)) {
+                progress[worker].ready.store(-1, std::memory_order_release);
+                return;
+            }
+            int end = std::min(cells, offset + team*chunk);
+            progress[worker].ready.store(end, std::memory_order_release);
+        }
+    }
+
+    bool wait_for(int end) const {
+        for (int i = 0; i < producers; ++i) {
+            for (;;) {
+                int ready = progress[i].ready.load(std::memory_order_acquire);
+                if (ready < 0) return false;
+                if (ready >= end) break;
+                __builtin_ia32_pause();
+            }
+        }
+        return true;
+    }
+};
+
+template<class Launch>
+bool pack_while_running(const double* input, unsigned char* buffer, int cells, Launch launch) {
+    GridPacker packer;
+    std::exception_ptr failure;
+    bool success = false;
+    #pragma omp parallel num_threads(3)
+    {
+        int id = omp_get_thread_num();
+        int workers = omp_get_num_threads() - 1;
+        if (id == 0) {
+            // A smaller team can still run the same loop, including
+            // doing all the packing on the caller if no worker started.
+            packer.producers = workers;
+            try {
+                success = launch(workers ? &packer : nullptr);
+            } catch (...) {
+                failure = std::current_exception();
+            }
+        } else {
+            packer.pack(input, buffer, cells, id-1, workers);
+        }
+    }
+    if (failure) std::rethrow_exception(failure);
+    return success;
 }
 
 bool evolve_bands(Workspace& ws, const double* input, double* output, const double* deposits,
                   float* grid, double* scratch, int h, int w, int steps, double dt,
-                  int bands, bool use24, bool pinned) {
+                  int bands, bool use24, bool pinned, const GridPacker* packer) {
     int cells = h * w;
     int bytes = use24 ? 3 : 4;
     auto* device_input = reinterpret_cast<unsigned char*>(grid);
@@ -996,12 +1403,13 @@ bool evolve_bands(Workspace& ws, const double* input, double* output, const doub
 
     // Estimate bandwidth from real downloads. With a fast link, DMA the
     // final doubles directly into the caller's page-locked output array.
+    // Start with direct copies so CPU expansion doesn't depress the
+    // first bandwidth estimate. Measure the last band of the solve.
     int direct_bands = 0;
-    if (pinned && ws.download_rate >= 8.0) direct_bands = bands;
-    else if (pinned && ws.download_rate >= 4.0) direct_bands = bands / 3;
-    // The last band's copy is less likely to contend with CPU input
-    // packing. Sample it on first use even when link speed is unknown.
-    if (pinned && ws.download_rate == 0.0) direct_bands = 1;
+    if (pinned && (ws.download_rate == 0.0 || ws.download_rate >= 8.0))
+        direct_bands = bands;
+    else if (pinned && ws.download_rate >= 4.0)
+        direct_bands = bands / 2;
     int first_direct = bands - direct_bands;
     size_t sample = 0;
     int uploaded = 0;
@@ -1011,14 +1419,23 @@ bool evolve_bands(Workspace& ws, const double* input, double* output, const doub
         int finish = std::min(h, row + rows + 2*padding) * w;
         int count = finish - uploaded;
         if (count > 0) {
-            if (!pack_grid(input+uploaded, ws.staging+bytes*uploaded, count, use24)) {
-                // Drain transfers before the full-precision retry reuses the buffers.
-                check(cudaStreamSynchronize(ws.download));
-                check(cudaStreamSynchronize(ws.upload));
-                return false;
+            // Upload the first half while the CPU packs the rest.
+            // Aim for at least 384 KiB per transfer. Round the split to
+            // a multiple of 64 cells to preserve alignment.
+            int chunk = count*bytes >= (768 << 10) ? (count+127)/128*64 : count;
+            for (int offset = uploaded; offset < finish; offset += chunk) {
+                int length = std::min(finish-offset, chunk);
+                bool valid = packer ? packer->wait_for(offset+length)
+                                    : pack_grid(input+offset, ws.staging+bytes*offset, length, use24);
+                if (!valid) {
+                    // Drain outstanding copies before the FP64 retry reuses storage.
+                    check(cudaStreamSynchronize(ws.download));
+                    check(cudaStreamSynchronize(ws.upload));
+                    return false;
+                }
+                check(cudaMemcpyAsync(device_input + bytes*offset, ws.staging + bytes*offset,
+                                      length*bytes, cudaMemcpyHostToDevice, ws.upload));
             }
-            check(cudaMemcpyAsync(device_input + bytes*uploaded, ws.staging + bytes*uploaded,
-                                  count*bytes, cudaMemcpyHostToDevice, ws.upload));
             check(cudaEventRecord(ws.uploaded, ws.upload));
             check(cudaStreamWaitEvent(ws.compute, ws.uploaded));
             uploaded = finish;
@@ -1039,7 +1456,14 @@ bool evolve_bands(Workspace& ws, const double* input, double* output, const doub
             left -= 4;
             int offset = band == 0 ? 0 : (row + 2*left)*w;
             int active = band == 0 && !circular ? rows + 2*left : rows;
-            advance<4>(ws.compute, current+offset, next+offset, active, w, dt, circular);
+            if (use24 && !circular && steps >= 32 && steps*dt <= 6.0 && active <= 24*65535) {
+                dim3 blocks((w+23)/24, (active+23)/24);
+                step_patch<<<blocks, dim3(32, 8), 0, ws.compute>>>(
+                    current+offset, next+offset, active, w, dt);
+            } else {
+                advance<4>(ws.compute, current+offset, next+offset, active, w, dt, circular,
+                           nullptr, steps*dt <= 6.0);
+            }
             std::swap(current, next);
         }
         current += row*w;
@@ -1121,8 +1545,7 @@ bool evolve_bands(Workspace& ws, const double* input, double* output, const doub
 
 bool run(Workspace& ws, const double* host_p, const double* host_m, const double* host_grid,
          const int64_t* host_coords, double* out, double* host_energy,
-         int n, int d, int h, int w, int steps, double dt, bool pinned, bool allow_fast_path) {
-    size_t features = size_t(n) * d;
+         int particles, int d, int h, int w, int steps, double dt, bool pinned, bool allow_fast_path) {
     size_t metric = size_t(d) * d;
     size_t cells = size_t(h) * w;
     bool diffuse = steps > 0 && dt != 0.0;
@@ -1137,7 +1560,7 @@ bool run(Workspace& ws, const double* host_p, const double* host_m, const double
     size_t band_size = compact ? size_t(h + (bands == 1 ? 0 : 2*steps)) * w : 0;
     bool use24 = compact && cells >= (1 << 17);
 
-    DepositBudget budget = deposit_budget(host_coords, host_grid, n, h, w, compact, diffuse);
+    DepositBudget budget = deposit_budget(host_coords, host_grid, particles, h, w, compact, diffuse);
     double metric_norm2 = 0;
     #pragma omp simd reduction(+:metric_norm2)
     for (size_t i = 0; i < metric; ++i) metric_norm2 += host_m[i] * host_m[i];
@@ -1145,60 +1568,76 @@ bool run(Workspace& ws, const double* host_p, const double* host_m, const double
     // at most R^2 ||M||_F / sqrt(d). Allow d^2 roundings and R for pooling.
     double factor = DBL_EPSILON * (double(d)*d + 4) * std::sqrt(metric_norm2 / d);
 
+    bool shift = false, grouped = false;
+    int width = direct_width(host_p, particles, d, metric_norm2, factor, budget.absolute, shift, grouped);
+    // Keep the actual count for all host traffic and for deposits. Only
+    // the Tensor Core path pads the device matrices to a full row tile.
+    // The particle error check assumes at most two units of cancellation
+    // by a negative input field. Compact grids enforce this while packing.
+    // The same budget also covers small grids and zero updates.
+    bool stable = !diffuse || (dt > 0.0 && dt <= 0.25 && steps <= 512 && steps*dt <= 6.0);
+    bool tensor = allow_fast_path && stable && budget.proportional >= 0.5*deposit_limit &&
+                  d >= 44 && d <= 128 && particles >= 2048 && particles <= 65536 &&
+                  metric_norm2 >= 0.09*metric && metric_norm2 <= 0.5625*metric;
+    int n = tensor ? (particles+127)/128*128 : particles;
+    size_t features = size_t(n) * d;
+    size_t metric_space = tensor ? (metric+15)/16*16 : metric;
+    // The three FP16 digits of each four-feature fragment occupy three uint2s.
+    size_t digit_count = tensor ? size_t(n) * ((d+3)/4) * 3 : 0;
+
     // Reuse the larger of the tiled attention storage and both field buffers.
     // Limit the score tile to about 512 MiB even for large particle sets.
     int tile_rows = (64 << 20) / std::max(1, n);
     int rows = std::min(n, std::max(1, tile_rows / 128 * 128));
-    bool shift = false, grouped = false;
-    int width = direct_width(host_p, n, d, metric_norm2, factor, budget.absolute, shift, grouped);
-    // Grouped pooling competes with the fused product at 32 features.
-    bool fused = allow_fast_path && !grouped && d >= warp && n >= 2048 && n%128 == 0 &&
-                 d%8 == 0 && rows%128 == 0 && n <= 32*65535 && metric_norm2 <= double(d)*d;
+    bool fused = tensor || (allow_fast_path && !grouped && d >= warp && n >= 2048 &&
+                            n%128 == 0 && d%8 == 0 && rows%128 == 0 && n <= 32*65535 &&
+                            metric_norm2 <= double(d)*d);
     if (fused) width = 0;
-    // Use three digits per feature for regular, moderately scaled inputs.
-    // Check packing error, vector concentration, weight spread and cancellation on the GPU.
-    bool tensor = fused && compact && d >= 64 && d <= 128 && n <= 16384 &&
-                  steps*dt <= 6.0 && metric_norm2 >= 0.09*metric && metric_norm2 <= 0.5625*metric;
     size_t attention = width ? size_t(width)*n : size_t(rows)*n + 1;
-    if (fused) attention += 15 + (tensor ? 3*features/2 + 5*n : features);
+    if (grouped) attention = 0;  // Uses the original P and the sums array.
+    if (fused) attention += 15 + (tensor ? 2*digit_count + 5*n : features);
     size_t scratch = std::max(attention, 2*band_size);
     // Pad the overflow flag to keep the score matrix aligned.
     size_t fields = diffuse ? 2*cells : 0;
     if (compact || fused) fields += 128 / sizeof(double);
-    ws.reserve(3*features + metric + 3*n + fields + scratch,
-               compact ? (use24 ? cells*3 + sizeof(int) : cells*4) : 0);
+    // Leave the grid and its overflow flag intact until the last DMA.
+    size_t host_grid_bytes = compact ? (use24 ? cells*3 + sizeof(int) : cells*4) : 0;
+    size_t energy_offset = (host_grid_bytes + 63) / 64 * 64;
+    bool stage_energy = use24 && particles > 0;
+    ws.reserve(3*features + metric_space + size_t(3)*n + fields + scratch,
+               stage_energy ? energy_offset + particles*sizeof(double) : host_grid_bytes);
     double* p = ws.data;
     double* m = p + features;
-    double* q = m + metric;
+    double* q = m + metric_space;
     double* sums = q + features;
     double* energy = sums + features;
     auto* coords = reinterpret_cast<int64_t*>(energy + n);
-    double* grid = reinterpret_cast<double*>(coords + 2*n);
+    double* grid = reinterpret_cast<double*>(coords + size_t(2)*n);
     double* next = grid + (diffuse ? cells : 0);
     double* scores = grid + fields;
     cudaStream_t stream = ws.compute;
-    // Split uploads so later transfers can overlap earlier score tiles.
-    // Tensor tiles use four groups. The other GEMMs use a roughly 3:2 split.
+    // Clear the field while the first projections are queued. The upload
+    // stream will also carry coordinates before the deposit.
+    if (diffuse) check(cudaMemsetAsync(grid, 0, cells * sizeof(double), ws.upload));
+
+    // Stagger the score strips so the early projections start sooner.
+    // Each interior boundary ends at a full 128-row tile.
     int uploads = tensor ? 4 : (!width && n >= 512 ? 2 : 1);
     auto end_of_group = [&](int group) {
         if (group == uploads) return n;
-        int tiles = tensor ? (n/128)*group/uploads : (n/128)*3/5;
+        constexpr int cuts[] = {4, 7, 11};
+        int tiles = tensor ? (n/128*cuts[group-1] + 8)/16 : (n/128)*3/5;
         return tiles * 128;
     };
     int first_upload = end_of_group(1);
     check(cudaMemcpyAsync(p, host_p, size_t(first_upload)*d*sizeof(double),
                           cudaMemcpyHostToDevice, stream));
     check(cudaMemcpyAsync(m, host_m, metric * sizeof(double), cudaMemcpyHostToDevice, stream));
-    if (diffuse) {
-        check(cudaMemcpyAsync(coords, host_coords, 2*n*sizeof(int64_t), cudaMemcpyHostToDevice, stream));
-        check(cudaMemsetAsync(grid, 0, cells * sizeof(double), ws.upload));
-        check(cudaEventRecord(ws.uploaded, ws.upload));
-    }
 
     // Use the column-major cuBLAS view of row-major P and M to form Q = P M / sqrt(d).
     const double scale = 1.0 / std::sqrt(double(d));
     const double one = 1.0, zero = 0.0;
-    int particle_blocks = (n + threads/warp - 1) / (threads/warp);
+    int particle_blocks = (size_t(particles) + threads/warp - 1) / (threads/warp);
     int* range_error = nullptr;
     if (compact || fused) {
         range_error = reinterpret_cast<int*>(grid + (diffuse ? 2*cells : 0));
@@ -1206,20 +1645,45 @@ bool run(Workspace& ws, const double* host_p, const double* host_m, const double
     }
     double* extra = fused ? scores + size_t(rows)*n + 16 : nullptr;
     TensorChecks bounds{};
+    // Each block covers 64 queries. For a 64-column panel switch to
+    // cuBLAS beyond a wave and a half on the 80 V100 SMs.
+    int panel = (d+15)/16*16;
+    bool packed = tensor && d <= 96 && (panel != 64 || n/64 <= 120);
+    double* padded = nullptr;
+    double* partials = nullptr;
+    if (packed) {
+        // The first half of the tile holds weights. The second half
+        // holds padded features, if needed, and the partial vectors
+        // for every row. At least 1,024 rows fit in the original tile.
+        int padding = panel != d;
+        int capacity = rows / 2 / panel - padding;
+        // Limit the cost of the final reduction while filling the SMs.
+        int waves = panel == 64 ? 6 : 8;
+        int target = (waves*80*64 + rows/2) / rows;
+        bounds.partitions = std::clamp(target, 1, std::min(16, capacity));
+        bounds.panel = panel;
+        bounds.stride = n*panel;
+        padded = scores + size_t(rows)*n/2;
+        partials = padded + padding*bounds.stride;
+        bounds.partials = partials;
+    }
     if (tensor) {
-        // The aligned padding between the score tile and the packed
-        // rows holds the two running maxima across all upload groups.
-        bounds.keys = reinterpret_cast<KeyMaxima*>(scores + size_t(rows)*n);
+        // Aligned padding after the weight tile holds the two maxima
+        // across all upload groups and the count of rows to repair.
+        bounds.state = reinterpret_cast<TensorState*>(scores + size_t(rows)*n);
         bounds.squares = extra;
+        // Reuse the score tile only after all value products have read it.
+        bounds.repair_rows = reinterpret_cast<int*>(scores);
+        bounds.repair_limit = n/8;
         bounds.queries = reinterpret_cast<QueryError*>(extra + n);
         bounds.precision_factor = factor / (2.0 * budget.proportional);
-        check(cudaMemsetAsync(bounds.keys, 0, sizeof(KeyMaxima), stream));
+        check(cudaMemsetAsync(bounds.state, 0, sizeof(TensorState), stream));
         check(cudaMemsetAsync(bounds.squares, 0, n*sizeof(double), stream));
     }
     double* query_scale = tensor ? extra + 3*n : nullptr;
     double* key_scale = tensor ? query_scale + n : nullptr;
     auto* query_parts = tensor ? reinterpret_cast<uint2*>(key_scale + n) : nullptr;
-    auto* key_parts = tensor ? query_parts + 3*features/4 : nullptr;
+    auto* key_parts = tensor ? query_parts + digit_count : nullptr;
     if (fused) check(cudaMemsetAsync(energy, 0, n*sizeof(double), stream));
     auto project = [&](int offset, int count) {
         const double* part = p + size_t(offset)*d;
@@ -1243,14 +1707,19 @@ bool run(Workspace& ws, const double* host_p, const double* host_m, const double
     };
     if (n > 0) project(0, first_upload);
     if (width) {
-        transpose_features<<<(n+threads-1)/threads, threads, 0, stream>>>(p, scores, n, d, width);
+        const double* keys = grouped ? p : scores;
+        if (!grouped)
+            transpose_features<<<(n+threads-1)/threads, threads, 0, stream>>>(p, scores, n, d, width);
         switch (width) {
-            case 2: pool_narrow<2>(stream, scores, q, sums, energy, n, d, shift, grouped); break;
-            case 4: pool_narrow<4>(stream, scores, q, sums, energy, n, d, shift, grouped); break;
-            case 8: pool_narrow<8>(stream, scores, q, sums, energy, n, d, shift, grouped); break;
-            case 16: pool_narrow<16>(stream, scores, q, sums, energy, n, d, shift, grouped); break;
-            case 24: pool_narrow<24>(stream, scores, q, sums, energy, n, d, shift, grouped); break;
-            case 32: pool_narrow<32>(stream, scores, q, sums, energy, n, d, shift, grouped); break;
+            case 2: pool_narrow<2>(stream, keys, q, sums, energy, n, d, shift, grouped); break;
+            case 4: pool_narrow<4>(stream, keys, q, sums, energy, n, d, shift, grouped); break;
+            case 8: pool_narrow<8>(stream, keys, q, sums, energy, n, d, shift, grouped); break;
+            case 12: pool_narrow<12>(stream, keys, q, sums, energy, n, d, shift, grouped); break;
+            case 16: pool_narrow<16>(stream, keys, q, sums, energy, n, d, shift, grouped); break;
+            case 20: pool_narrow<20>(stream, keys, q, sums, energy, n, d, shift, grouped); break;
+            case 24: pool_narrow<24>(stream, keys, q, sums, energy, n, d, shift, grouped); break;
+            case 28: pool_narrow<28>(stream, keys, q, sums, energy, n, d, shift, grouped); break;
+            case 32: pool_narrow<32>(stream, keys, q, sums, energy, n, d, shift, grouped); break;
         }
     } else if (n > 0) {
         auto* largest_norm2 = reinterpret_cast<unsigned long long*>(scores + size_t(rows)*n);
@@ -1258,9 +1727,21 @@ bool run(Workspace& ws, const double* host_p, const double* host_m, const double
         auto score = [&](int key, int keys, int query, int queries, double* dest) {
             if (tensor) {
                 dim3 blocks(keys/64, queries/32);
-                tensor_weights<<<blocks, 128, 0, stream>>>(
-                    query_parts + query, key_parts + key, query_scale + query, key_scale + key,
-                    dest, energy + query, bounds.squares + query, n, d, range_error);
+                // Each strip starts on a 128-row and 128-key boundary.
+                // In packed storage each key advances 64 words in its panel.
+                auto launch = [&](auto clip, auto compact_weights) {
+                    constexpr bool encode = decltype(compact_weights)::value;
+                    double* tile = encode ? scores + (dest-scores-key)/2 + 32*key : dest;
+                    tensor_weights<decltype(clip)::value, encode><<<blocks, 128, 0, stream>>>(
+                        query_parts + query, key_parts + key, query_scale + query, key_scale + key,
+                        tile, energy + query, bounds.squares + query, n, d, range_error, particles-key);
+                };
+                auto stripe = [&](auto clip) {
+                    if (packed) launch(clip, std::true_type{});
+                    else launch(clip, std::false_type{});
+                };
+                if (key+keys > particles) stripe(std::true_type{});
+                else stripe(std::false_type{});
                 return;
             }
             if (fused) {
@@ -1283,8 +1764,13 @@ bool run(Workspace& ws, const double* host_p, const double* host_m, const double
             if (done) score(leading, current-leading, 0, done, scores + leading);
             if (added) score(0, current, done, added, scores + size_t(done)*n);
             size_t offset = size_t(current)*d;
-            check(cudaMemcpyAsync(p + offset, host_p + offset, size_t(finish-current)*d*sizeof(double),
+            int copy_end = std::min(particles, finish);
+            check(cudaMemcpyAsync(p + offset, host_p + offset, size_t(copy_end-current)*d*sizeof(double),
                                   cudaMemcpyHostToDevice, ws.upload));
+            if (finish > copy_end) {
+                check(cudaMemsetAsync(p + size_t(copy_end)*d, 0,
+                                      size_t(finish-copy_end)*d*sizeof(double), ws.upload));
+            }
             check(cudaEventRecord(ws.uploaded, ws.upload));
             check(cudaStreamWaitEvent(stream, ws.uploaded));
             project(current, finish-current);
@@ -1293,6 +1779,11 @@ bool run(Workspace& ws, const double* host_p, const double* host_m, const double
         if (!tensor) {
             check_scale<<<particle_blocks, threads, 0, stream>>>(
                 p, n, d, factor, budget.absolute, largest_norm2, range_error);
+        }
+        const double* values = p;
+        if (packed && panel != d) {
+            pad_values<<<n/8, dim3(32, 8), 0, stream>>>(p, padded, d, panel);
+            values = padded;
         }
         for (int base = 0; base < n; base += rows) {
             int count = std::min(rows, n - base);
@@ -1317,8 +1808,20 @@ bool run(Workspace& ws, const double* host_p, const double* host_m, const double
                 else
                     softmax_long<1024><<<count, 1024, 0, stream>>>(scores, totals, n);
             }
-            check(cublasDgemm(ws.blas, CUBLAS_OP_N, CUBLAS_OP_N, d, count, n,
-                              &one, p, d, scores, n, &zero, sums+first, d));
+            if (packed) {
+                auto* weights = reinterpret_cast<unsigned*>(scores);
+                auto* output = partials + size_t(base)*panel;
+                dim3 blocks(count/64, bounds.partitions);
+                switch (panel) {
+                    case 48: pool_values<48, 128><<<blocks, 128, 0, stream>>>(weights, values, output, n); break;
+                    case 64: pool_values<64, 128><<<blocks, 128, 0, stream>>>(weights, values, output, n); break;
+                    case 80: pool_values<80, 256><<<blocks, 256, 0, stream>>>(weights, values, output, n); break;
+                    case 96: pool_values<96, 256><<<blocks, 256, 0, stream>>>(weights, values, output, n); break;
+                }
+            } else {
+                check(cublasDgemm(ws.blas, CUBLAS_OP_N, CUBLAS_OP_N, d, count, n,
+                                  &one, p, d, scores, n, &zero, sums+first, d));
+            }
             if (!tensor) {
                 refine_pool<<<count, threads, 0, stream>>>(
                     largest_norm2, scores, sums+first, energy+base, p+first, p, m, n, d,
@@ -1327,23 +1830,65 @@ bool run(Workspace& ws, const double* host_p, const double* host_m, const double
         }
     }
 
-    if (diffuse) check(cudaStreamWaitEvent(stream, ws.uploaded));
+    if (diffuse) {
+        if (particles > 0) {
+            check(cudaMemcpyAsync(coords, host_coords, size_t(particles)*2*sizeof(int64_t),
+                                  cudaMemcpyHostToDevice, ws.upload));
+        }
+        check(cudaEventRecord(ws.uploaded, ws.upload));
+        check(cudaStreamWaitEvent(stream, ws.uploaded));
+    }
     if (n > 0) {
         deposit<<<particle_blocks, threads, 0, stream>>>(
-            sums, coords, energy, diffuse ? grid : nullptr, n, d, w, bounds, range_error);
+            sums, coords, energy, diffuse ? grid : nullptr, particles, d, w, bounds, range_error);
+    }
+    if (tensor) {
+        // Allow at most one eighth of the rows to use individual repair.
+        // Even at 65,536 particles the tile holds at least 1,024 rows.
+        // The ID list and partial vectors together use fewer than 34 rows.
+        unsigned blocks = std::max(512u, bounds.repair_limit);
+        double* partial = scores + n;
+        split_rows<<<blocks, warp*repair_warps, 0, stream>>>(
+            p, q, partial, particles, d, bounds, range_error);
+        constexpr int rows_per_block = threads/warp;
+        unsigned groups = (bounds.repair_limit + rows_per_block-1) / rows_per_block;
+        finish_rows<<<groups, threads, 0, stream>>>(
+            partial, coords, energy, diffuse ? grid : nullptr, w, bounds,
+            blocks, factor, budget, range_error);
+    }
+    if (stage_energy) {
+        // The wait captures this record before band zero reuses the event.
+        // Evolving the grid and returning the energy can then overlap.
+        check(cudaEventRecord(ws.finished[0], stream));
+        check(cudaStreamWaitEvent(ws.download, ws.finished[0]));
+        check(cudaMemcpyAsync(ws.staging + energy_offset, energy, particles*sizeof(double),
+                              cudaMemcpyDeviceToHost, ws.download));
     }
     if (!diffuse) {
         std::memcpy(out, host_grid, cells * sizeof(double));
     } else if (!compact) {
         evolve_double(stream, host_grid, out, grid, next, h, w, steps, dt);
-    } else if (!evolve_bands(ws, host_grid, out, grid, reinterpret_cast<float*>(next),
-                             scores, h, w, steps, dt, bands, use24, pinned)) {
-        // A range or precision check requested a full-precision retry.
-        check(cudaStreamSynchronize(stream));
-        return false;
+    } else {
+        auto evolve = [&](const GridPacker* packer) {
+            return evolve_bands(ws, host_grid, out, grid, reinterpret_cast<float*>(next),
+                                scores, h, w, steps, dt, bands, use24, pinned, packer);
+        };
+        bool parallel = use24 && bands > 1 && cells >= 16*features;
+        bool success = parallel ? pack_while_running(host_grid, ws.staging, cells, evolve)
+                                : evolve(nullptr);
+        if (!success) {
+            // A range or precision check requested a full-precision retry.
+            check(cudaStreamSynchronize(stream));
+            return false;
+        }
     }
     check(cudaGetLastError());
-    check(cudaMemcpyAsync(host_energy, energy, n * sizeof(double), cudaMemcpyDeviceToHost, stream));
+    if (stage_energy) {
+        // The last completed download covers both the energy and range flag.
+        std::memcpy(host_energy, ws.staging + energy_offset, particles*sizeof(double));
+        return true;
+    }
+    check(cudaMemcpyAsync(host_energy, energy, particles * sizeof(double), cudaMemcpyDeviceToHost, stream));
     int retry = 0;
     // The 24-bit grid path checks this flag after downloading its last band.
     if (range_error && !use24)
@@ -1351,7 +1896,7 @@ bool run(Workspace& ws, const double* host_p, const double* host_m, const double
     check(cudaStreamSynchronize(stream));
     if (retry) return false;
     if (!diffuse) {
-        for (int i = 0; i < n; ++i)
+        for (int i = 0; i < particles; ++i)
             out[host_coords[2*i] * w + host_coords[2*i+1]] += host_energy[i];
     }
     return true;
