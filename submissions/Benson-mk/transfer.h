@@ -9,7 +9,7 @@ constexpr unsigned compact_sign = 1u << 23;
 constexpr unsigned compact_mask = compact_sign - 1;
 constexpr int input_scale = 1 << 22;
 
-bool pack_grid(const double* input, unsigned char* buffer, int count, bool use24);
+bool pack_grid(const double* input, unsigned char* buffer, int count, bool use24, bool cached = false);
 void expand_grid(const unsigned char* buffer, double* output, int count, bool use24);
 
 // Signed fixed point with half-unit error at most 2^-29.

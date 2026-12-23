@@ -32,7 +32,7 @@ double unpack_one(const unsigned char* in) {
 
 }  // namespace
 
-bool pack_grid(const double* input, unsigned char* buffer, int count, bool use24) {
+bool pack_grid(const double* input, unsigned char* buffer, int count, bool use24, bool cached) {
     if (!use24) {
         auto* packed = reinterpret_cast<float*>(buffer);
         double peak = 0;
@@ -68,11 +68,18 @@ bool pack_grid(const double* input, unsigned char* buffer, int count, bool use24
             }
             // Join four 12-byte groups into three aligned 16-byte stores.
             auto* out = reinterpret_cast<__m128i*>(buffer+3*i);
-            _mm_stream_si128(out, _mm_or_si128(group[0], _mm_slli_si128(group[1], 12)));
-            _mm_stream_si128(out+1, _mm_or_si128(_mm_srli_si128(group[1], 4),
-                                                 _mm_slli_si128(group[2], 8)));
-            _mm_stream_si128(out+2, _mm_or_si128(_mm_srli_si128(group[2], 8),
-                                                 _mm_slli_si128(group[3], 4)));
+            __m128i a = _mm_or_si128(group[0], _mm_slli_si128(group[1], 12));
+            __m128i b = _mm_or_si128(_mm_srli_si128(group[1], 4), _mm_slli_si128(group[2], 8));
+            __m128i c = _mm_or_si128(_mm_srli_si128(group[2], 8), _mm_slli_si128(group[3], 4));
+            if (cached) {
+                _mm_store_si128(out, a);
+                _mm_store_si128(out+1, b);
+                _mm_store_si128(out+2, c);
+            } else {
+                _mm_stream_si128(out, a);
+                _mm_stream_si128(out+1, b);
+                _mm_stream_si128(out+2, c);
+            }
         }
         _mm_sfence();
         // Reject magnitudes >= 2^23. Unsigned maxima also catch the
@@ -121,7 +128,7 @@ void expand_grid(const unsigned char* buffer, double* output, int count, bool us
 // Fence each producer's non-temporal stores before uploading its slice.
 void pack_features(const double* input, int* packed, int count) {
     int end = count / 16 * 16;
-    #pragma omp parallel num_threads(4)
+    #pragma omp parallel if(!omp_in_parallel()) num_threads(4)
     {
         #pragma omp for schedule(static) nowait
         for (int i = 0; i < end; i += 16) {

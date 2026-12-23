@@ -12,6 +12,13 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+
+#if defined(__linux__)
+#include <linux/mempolicy.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 #include <type_traits>
 
 #include <cublas_v2.h>
@@ -44,6 +51,78 @@ struct PatchGraph {
     ~PatchGraph() { clear(); }
 };
 
+// The host reads the original grid and DMA writes the output grid.
+// On two-node hosts, put just the staging traffic on the other memory
+// controller when the caller uses the default policy. The policy covers
+// only this private mapping and ends when the workspace releases it.
+struct Staging {
+    unsigned char* address = nullptr;
+    size_t bytes = 0;
+    bool registered = false;
+
+    bool try_alternate(size_t size) {
+#if defined(__linux__) && defined(SYS_get_mempolicy) && defined(SYS_mbind) && defined(SYS_getcpu)
+        if (size < (1u << 20)) return false;
+        int policy = -1;
+        unsigned node = 0;
+        unsigned long allowed = 0;
+        constexpr unsigned bits = sizeof(allowed) * 8;
+        if (syscall(SYS_get_mempolicy, &policy, nullptr, 0, nullptr, 0) || policy != MPOL_DEFAULT ||
+            syscall(SYS_get_mempolicy, nullptr, &allowed, bits, nullptr, MPOL_F_MEMS_ALLOWED) ||
+            syscall(SYS_getcpu, nullptr, &node, nullptr) || node >= bits)
+            return false;
+        unsigned long current = 1ul << node;
+        unsigned long other = allowed & ~current;
+        if (!(allowed & current) || !other || (other & (other-1))) return false;
+
+        void* base = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (base == MAP_FAILED) return false;
+        if (syscall(SYS_mbind, base, size, MPOL_PREFERRED, &other, bits, 0) == 0) {
+            madvise(base, size, MADV_HUGEPAGE);
+            std::memset(base, 0, size);
+            if (cudaHostRegister(base, size, cudaHostRegisterDefault) == cudaSuccess) {
+                address = static_cast<unsigned char*>(base);
+                bytes = size;
+                registered = true;
+                return true;
+            }
+            cudaGetLastError();
+        }
+        munmap(base, size);
+#endif
+        return false;
+    }
+
+    cudaError_t clear() {
+        if (!address) return cudaSuccess;
+        cudaError_t result;
+#if defined(__linux__)
+        if (registered) {
+            result = cudaHostUnregister(address);
+            if (result == cudaSuccess) munmap(address, bytes);
+        } else
+#endif
+        {
+            result = cudaFreeHost(address);
+        }
+        if (result == cudaSuccess) {
+            bytes = 0;
+            address = nullptr;
+            registered = false;
+        }
+        return result;
+    }
+
+    void reserve(size_t size) {
+        if (size <= bytes) return;
+        check(clear());
+        if (try_alternate(size)) return;
+        check(cudaMallocHost(&address, size));
+        bytes = size;
+    }
+    ~Staging() { clear(); }
+};
+
 // Reuse storage and CUDA handles within one calling thread. Every invocation
 // uploads fresh inputs and writes into new NumPy arrays.
 struct Workspace {
@@ -51,6 +130,8 @@ struct Workspace {
     cudaStream_t upload = nullptr;
     cudaStream_t download = nullptr;
     cudaEvent_t uploaded = nullptr;
+    static constexpr int upload_slots = 4;
+    cudaEvent_t copied[upload_slots] = {};
     cudaEvent_t begin_copy = nullptr;
     cudaEvent_t end_copy = nullptr;
     // A small ring covers alternating grid sizes without unbounded growth.
@@ -62,14 +143,14 @@ struct Workspace {
     cublasHandle_t blas = nullptr;
     double* data = nullptr;
     size_t capacity = 0;
-    unsigned char* staging = nullptr;
-    size_t host_capacity = 0;
+    Staging staging;
 
     void initialize() {
         check(cudaStreamCreateWithFlags(&compute, cudaStreamNonBlocking));
         check(cudaStreamCreateWithFlags(&upload, cudaStreamNonBlocking));
         check(cudaStreamCreateWithFlags(&download, cudaStreamNonBlocking));
         check(cudaEventCreateWithFlags(&uploaded, cudaEventDisableTiming));
+        for (auto& event : copied) check(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
         check(cudaEventCreate(&begin_copy));
         check(cudaEventCreate(&end_copy));
         for (auto& event : finished) check(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
@@ -86,22 +167,16 @@ struct Workspace {
             check(cudaMalloc(&data, elements * sizeof(double)));
             capacity = elements;
         }
-        if (staging_bytes > host_capacity) {
-            if (staging) check(cudaFreeHost(staging));
-            staging = nullptr;
-            host_capacity = 0;
-            check(cudaMallocHost(&staging, staging_bytes));
-            host_capacity = staging_bytes;
-        }
+        staging.reserve(staging_bytes);
     }
 
     ~Workspace() {
-        if (staging) cudaFreeHost(staging);
         if (data) cudaFree(data);
         if (blas) cublasDestroy(blas);
         for (auto event : finished) if (event) cudaEventDestroy(event);
         if (end_copy) cudaEventDestroy(end_copy);
         if (begin_copy) cudaEventDestroy(begin_copy);
+        for (auto event : copied) if (event) cudaEventDestroy(event);
         if (uploaded) cudaEventDestroy(uploaded);
         if (download) cudaStreamDestroy(download);
         if (upload) cudaStreamDestroy(upload);
@@ -165,7 +240,7 @@ DepositBudget deposit_budget(const int64_t* coords, const double* grid, int n, i
 }
 
 __global__ void check_scale(const double* p, int n, int d, double factor,
-                            double limit, unsigned long long* largest_norm2, int* range_error) {
+                            double limit, unsigned long long* largest_norm2, int* range_error, double* key_norms) {
     int row = (blockIdx.x * blockDim.x + threadIdx.x) / warp;
     if (row >= n) return;
     int lane = threadIdx.x % warp;
@@ -176,6 +251,7 @@ __global__ void check_scale(const double* p, int n, int d, double factor,
     }
     norm2 = warp_reduce<false>(norm2);
     if (lane != 0) return;
+    key_norms[row] = norm2;
     if (range_error && norm2 > fast_norm2_limit) atomicExch(range_error, 1);
     // Nonnegative doubles have the same ordering as their unsigned bit patterns.
     double bound = norm2 * sqrt(norm2) * factor;
@@ -188,7 +264,8 @@ __global__ void check_scale(const double* p, int n, int d, double factor,
 __global__ void refine_pool(const unsigned long long* largest_norm2, double* weights,
                             double* sums, double* denominators, const double* queries,
                             const double* p, const double* m, int n, int d,
-                            double metric_norm2, double factor, DepositBudget budget) {
+                            double metric_norm2, double factor, DepositBudget budget,
+                            const double* key_norms, int base) {
     if (!*largest_norm2) return;
     double* pooled = sums + size_t(blockIdx.x) * d;
     double norm2 = 0;
@@ -209,9 +286,16 @@ __global__ void refine_pool(const unsigned long long* largest_norm2, double* wei
     const double cutoff = max_norm2 > fast_norm2_limit
                           ? 0.0 : exp(-64.0) * (denominators[blockIdx.x]/n);
     int contenders = 0;
-    for (int j = threadIdx.x; j < n; j += threads) contenders += row[j] >= cutoff;
+    double moment = 0.;
+    for (int j = threadIdx.x; j < n; j += threads) {
+        contenders += row[j] >= cutoff;
+        moment += row[j] * key_norms[j];
+    }
     __syncthreads();
     if (block_reduce<false>(contenders) < 2) return;
+    __syncthreads();
+    double mean_norm2 = block_reduce<false>(moment) * inverse;
+    double query_norm2 = key_norms[base + blockIdx.x];
     const double* query = queries + size_t(blockIdx.x) * d;
     // A wide matrix can make the coarse bound pessimistic. At any point
     // inside row a of the scalar sum, the coefficients of P[j] are a mix
@@ -231,6 +315,16 @@ __global__ void refine_pool(const unsigned long long* largest_norm2, double* wei
     double bound = DBL_EPSILON * max_norm2 *
                    (d * sqrt(2*prefix_norm2) + 4*sqrt(max_norm2 * metric_norm2 / d));
     if (bound <= limit) return;
+    // If |logit_error[j]| <= slope * ||p[j]||, the mass-weighted
+    // change in the numerator scales with E[||p[j]||^2]. When even the
+    // largest perturbation is below .05, account for normalization,
+    // amplification and pooling roundoff before skipping the scalar retry.
+    if (n <= 65536 && d <= 128 && max_norm2 <= fast_norm2_limit && mean_norm2 >= 0.) {
+        double slope = DBL_EPSILON *
+            (d * sqrt(2*prefix_norm2) + (d+4)*sqrt(query_norm2*metric_norm2/d));
+        double margin = 4.*slope*mean_norm2 + (8.*n*DBL_EPSILON + 2.e-11)*sqrt(mean_norm2);
+        if (slope*sqrt(max_norm2) < .05 && margin <= limit) return;
+    }
 
     double largest = -INFINITY;
     for (int j = threadIdx.x; j < n; j += threads) {
@@ -1309,7 +1403,7 @@ __device__ __forceinline__ float strip_update(float x, float vertical, float hor
 }
 
 template<int rounds, int span, int groups>
-__global__ void sweep_rows(const float* __restrict__ input, float* __restrict__ output, int rows,
+__global__ __launch_bounds__(32*groups, 4) void sweep_rows(const float* __restrict__ input, float* __restrict__ output, int rows,
                            int width, float dt, int updates) {
     constexpr int inner = 128 - 2 * rounds;
     constexpr int height = groups * span - 2 * rounds;
@@ -1519,8 +1613,55 @@ struct GridPacker {
     Progress progress[2];
     int producers = 0;
 
+    // When staging is limited to the main controller, a few cached
+    // chunks reduce host memory traffic. Each slot belongs to the
+    // CPU until its copy is queued and to the GPU until that copy ends.
+    static constexpr int chunk_cells = 65536;
+    static constexpr int slots = Workspace::upload_slots;
+    bool recycle = false;
+    std::atomic<int> available{slots * chunk_cells};
+    std::atomic<bool> stop{false};
+
+    void pack_slots(const double* input, unsigned char* output, int cells, int worker, int team) {
+        int stride = (chunk_cells + team*64 - 1) / (team*64) * 64;
+        for (int first = 0; first < cells; first += chunk_cells) {
+            while (available.load(std::memory_order_acquire) <= first) {
+                if (stop.load(std::memory_order_acquire)) return;
+                __builtin_ia32_pause();
+            }
+            int begin = first + stride * worker;
+            int end = std::min(first + chunk_cells, cells);
+            int length = std::min(stride, end - begin);
+            int slot = (first / chunk_cells) % slots;
+            int pos = slot * chunk_cells + worker * stride;
+            if (length > 0 && !pack_grid(input + begin, output + 3*pos, length, true, true)) {
+                progress[worker].ready.store(-1, std::memory_order_release);
+                return;
+            }
+            progress[worker].ready.store(end, std::memory_order_release);
+        }
+    }
+
+    bool upload_slots(Workspace& ws, unsigned char* device, int& offset, int needed, int cells) {
+        while (offset < needed) {
+            int index = offset / chunk_cells;
+            int slot = index % slots;
+            if (index >= slots - 1) {
+                check(cudaEventSynchronize(ws.copied[(slot + 1) % slots]));
+                available.store(std::min(cells, offset + 2*chunk_cells), std::memory_order_release);
+            }
+            int end = std::min(cells, offset + chunk_cells);
+            if (!wait_for(end)) return false;
+            check(cudaMemcpyAsync(device + 3*offset, ws.staging.address + 3*slot*chunk_cells,
+                                  3*(end - offset), cudaMemcpyHostToDevice, ws.upload));
+            check(cudaEventRecord(ws.copied[slot], ws.upload));
+            offset = end;
+        }
+        return true;
+    }
+
     void pack(const double* input, unsigned char* output, int cells, int worker, int team) {
-        constexpr int chunk = 1 << 14;
+        constexpr int chunk = 1 << 15;
         for (int offset = 0; offset < cells; offset += team*chunk) {
             int first = offset + worker*chunk;
             int length = std::min(chunk, cells - first);
@@ -1530,6 +1671,16 @@ struct GridPacker {
             }
             int end = std::min(cells, offset + team*chunk);
             progress[worker].ready.store(end, std::memory_order_release);
+        }
+    }
+
+    void convert(const double* input, int* output, int words, int worker, int team) {
+        constexpr int chunk = 1 << 15;
+        for (int offset = 0; offset < words; offset += team * chunk) {
+            int first = offset + worker * chunk;
+            int length = std::min(chunk, words - first);
+            if (length > 0) pack_features(input + first, output + first, length);
+            progress[worker].ready.store(std::min(words, offset + team*chunk), std::memory_order_release);
         }
     }
 
@@ -1547,34 +1698,76 @@ struct GridPacker {
 };
 
 template<class Launch>
-bool pack_while_running(const double* input, unsigned char* buffer, int cells, Launch launch) {
-    GridPacker packer;
-    std::exception_ptr failure;
-    bool success = false;
+bool team_run(const double* grid, unsigned char* buffer, int cells,
+              const double* keys, int* digits, int words, bool recycle, Launch task) {
+    GridPacker field, features;
+    field.recycle = recycle;
+    bool complete = false;
+    std::exception_ptr error;
     #pragma omp parallel num_threads(3)
     {
-        int id = omp_get_thread_num();
-        int workers = omp_get_num_threads() - 1;
-        if (id == 0) {
-            // A smaller team can still run the same loop, including
-            // doing all the packing on the caller if no worker started.
-            packer.producers = workers;
+        int team = omp_get_num_threads() - 1;
+        int worker = omp_get_thread_num() - 1;
+        if (worker < 0) {
+            field.producers = features.producers = team;
             try {
-                success = launch(workers ? &packer : nullptr);
+                complete = task(team ? &field : nullptr, words && team ? &features : nullptr);
             } catch (...) {
-                failure = std::current_exception();
+                error = std::current_exception();
             }
+            field.stop.store(true, std::memory_order_release);
         } else {
-            packer.pack(input, buffer, cells, id-1, workers);
+            if (words) features.convert(keys, digits, words, worker, team);
+            if (recycle) field.pack_slots(grid, buffer, cells, worker, team);
+            else field.pack(grid, buffer, cells, worker, team);
         }
     }
-    if (failure) std::rethrow_exception(failure);
-    return success;
+    if (error) std::rethrow_exception(error);
+    return complete;
+}
+
+// Transfer up to eight slices and project each pair as soon as it arrives.
+// Every interior slice contains complete 128-row tiles. Only the last
+// projection consumes the zero-padded rows.
+void upload_features(Workspace& ws, const GridPacker* producer, const double* input,
+                     int* host, int* device, double* p, double* q, const double* m,
+                     double* scratch, int particles, int n, int d) {
+    constexpr int slices = 8;
+    int rows_per_slice = (n / 128 + slices - 1) / slices * 128;
+    int panel = (d + 31) / 32 * 32;
+    auto* norms = reinterpret_cast<float*>(scratch + (2*panel + 1)*n + n*n/64);
+    const double scale = 1.0 / std::sqrt(double(d));
+    const double zero = 0.0;
+    int projected = 0;
+    for (int first = 0; first < particles; first += rows_per_slice) {
+        int end = std::min(particles, first + rows_per_slice);
+        int words = (end - first) * d;
+        int offset = first * d;
+        if (producer) producer->wait_for(end * d);
+        else pack_features(input + offset, host + offset, words);
+        check(cudaMemcpyAsync(device + offset, host + offset, words * sizeof(int),
+                              cudaMemcpyHostToDevice, ws.upload));
+
+        bool last = end == particles;
+        if (!last && end - projected < 2 * rows_per_slice) continue;
+        check(cudaEventRecord(ws.uploaded, ws.upload));
+        check(cudaStreamWaitEvent(ws.compute, ws.uploaded));
+        int count = end - projected;
+        expand_norms<<<(count + 7) / 8, 256, 0, ws.compute>>>(
+            device, p, norms, projected, count, d);
+        if (last && particles < n) {
+            check(cudaMemsetAsync(p + particles*d, 0, (n - particles)*d*sizeof(double), ws.compute));
+            count += n - particles;
+        }
+        check(cublasDgemm(ws.blas, CUBLAS_OP_N, CUBLAS_OP_N, d, count, d,
+                          &scale, m, d, p + projected*d, d, &zero, q + projected*d, d));
+        projected = end;
+    }
 }
 
 bool evolve_bands(Workspace& ws, const double* input, double* output, const double* deposits,
                   float* grid, double* scratch, int h, int w, int steps, double dt,
-                  int bands, bool use24, bool pinned, const GridPacker* packer,
+                  int bands, bool use24, bool pinned, GridPacker* packer,
                   const int64_t* coords, int check_sites) {
     int cells = h * w;
     int bytes = use24 ? 3 : 4;
@@ -1590,7 +1783,7 @@ bool evolve_bands(Workspace& ws, const double* input, double* output, const doub
     if (patches) {
         int count = std::clamp(int(std::ceil(std::sqrt(cells/65536.0))), 4, max_bands);
         if (slow_link) count = std::max(count, 8);
-        if (sweep) count = slow_link ? 6 : 4;
+        if (sweep) count = slow_link ? 6 : (steps >= 128 ? 5 : 4);
         bands = std::min(count, h/24);
     }
     bool circular = bands == 1;
@@ -1605,6 +1798,7 @@ bool evolve_bands(Workspace& ws, const double* input, double* output, const doub
     int trim = bands >= 5 && steps >= 64 ? 1 : 0;
     for (int k = 1; k < bands; ++k) {
         int end = int(int64_t(2*k-trim)*h / (2*(bands-trim)));
+        if (sweep && !slow_link && bands == 5) end = int(int64_t(3*k-1)*h / 13);
         if (patches) {
             int span = sweep ? sweep_rows_out : 24;
             end = (end+span/2)/span*span;
@@ -1637,24 +1831,36 @@ bool evolve_bands(Workspace& ws, const double* input, double* output, const doub
         int rows = edges[band+1] - row;
         int finish = std::min(h, row + rows + 2*padding) * w;
         int count = finish - uploaded;
-        if (count > 0) {
+        if (count > 0 && packer && packer->recycle) {
+            if (!packer->upload_slots(ws, device_input, uploaded, finish, cells)) {
+                check(cudaStreamSynchronize(ws.download));
+                check(cudaStreamSynchronize(ws.upload));
+                return false;
+            }
+            check(cudaEventRecord(ws.uploaded, ws.upload));
+            check(cudaStreamWaitEvent(ws.compute, ws.uploaded));
+        } else if (count > 0) {
             // Upload the first half while the CPU packs the rest.
             // Aim for at least 384 KiB per transfer. Round the split to
             // a multiple of 64 cells to preserve alignment.
             int chunk = count*bytes >= (768 << 10) ? (count+127)/128*64 : count;
+            if (sweep && count >= (1 << 17) && !slow_link) {
+                if (bands == 5) chunk = band ? (count+127)/128*64 : (count+255)/256*64;
+                else chunk = (count+191)/192*64;
+            }
             if (sweep && !band && count > 131072 && slow_link)
                 chunk = (count+255)/256*64;
             for (int offset = uploaded; offset < finish; offset += chunk) {
                 int length = std::min(finish-offset, chunk);
                 bool valid = packer ? packer->wait_for(offset+length)
-                                    : pack_grid(input+offset, ws.staging+bytes*offset, length, use24);
+                                    : pack_grid(input+offset, ws.staging.address+bytes*offset, length, use24);
                 if (!valid) {
                     // Drain outstanding copies before the FP64 retry reuses storage.
                     check(cudaStreamSynchronize(ws.download));
                     check(cudaStreamSynchronize(ws.upload));
                     return false;
                 }
-                check(cudaMemcpyAsync(device_input + bytes*offset, ws.staging + bytes*offset,
+                check(cudaMemcpyAsync(device_input + bytes*offset, ws.staging.address + bytes*offset,
                                       length*bytes, cudaMemcpyHostToDevice, ws.upload));
             }
             check(cudaEventRecord(ws.uploaded, ws.upload));
@@ -1762,7 +1968,7 @@ bool evolve_bands(Workspace& ws, const double* input, double* output, const doub
             bool measure = !direct_bands && !sample && ws.download_rate < 8.0 &&
                            size_t(size) >= sample_bytes;
             if (measure) check(cudaEventRecord(ws.begin_copy, ws.download));
-            check(cudaMemcpyAsync(ws.staging + bytes*row*w, packed, size,
+            check(cudaMemcpyAsync(ws.staging.address + bytes*row*w, packed, size,
                                   cudaMemcpyDeviceToHost, ws.download));
             if (measure) {
                 check(cudaEventRecord(ws.end_copy, ws.download));
@@ -1770,7 +1976,7 @@ bool evolve_bands(Workspace& ws, const double* input, double* output, const doub
             }
         }
         if (use24 && band == bands-1) {
-            check(cudaMemcpyAsync(ws.staging + size_t(bytes)*cells, overflow, sizeof(int),
+            check(cudaMemcpyAsync(ws.staging.address + size_t(bytes)*cells, overflow, sizeof(int),
                                   cudaMemcpyDeviceToHost, ws.download));
         }
         check(cudaEventRecord(ws.finished[band], ws.download));
@@ -1782,9 +1988,9 @@ bool evolve_bands(Workspace& ws, const double* input, double* output, const doub
         int count = edges[band+1] * w - start;
         int dest = (start + padding*w) % cells;
         int first = std::min(count, cells-dest);
-        expand_grid(ws.staging + bytes*start, output+dest, first, use24);
+        expand_grid(ws.staging.address + bytes*start, output+dest, first, use24);
         if (first < count)
-            expand_grid(ws.staging + bytes*(start+first), output, count-first, use24);
+            expand_grid(ws.staging.address + bytes*(start+first), output, count-first, use24);
     }
     if (direct_bands) check(cudaStreamSynchronize(ws.download));
     if (sample) {
@@ -1795,7 +2001,7 @@ bool evolve_bands(Workspace& ws, const double* input, double* output, const doub
     }
     if (use24) {
         int flag;
-        std::memcpy(&flag, ws.staging + size_t(bytes)*cells, sizeof(int));
+        std::memcpy(&flag, ws.staging.address + size_t(bytes)*cells, sizeof(int));
         if (flag) return false;
     }
     return true;
@@ -1898,12 +2104,16 @@ bool run(Workspace& ws, const double* host_p, const double* host_m, const double
                             metric_norm2 <= double(d)*d);
     if (fused) width = 0;
     size_t attention = width ? size_t(width)*n : size_t(rows)*n + 1;
+    // The FP64 retry stores key norms after the score and transpose buffers.
+    if (!tensor && !width && !grouped) attention += n;
     if (grouped) attention = 0;  // Uses the original P and the sums array.
     if (streamed) {
         size_t panel = (d+31)/32*32;
         // Packed keys, query and key digits, partial output, two floats per
-        // row and one selection bit per query-key pair.
-        attention = 2*panel*n + n + size_t(n)*n/64;
+        // row and one selection bit per query-key pair. The final region
+        // holds key norms, a second partial vector and two more floats
+        // per row so two blocks can share a query.
+        attention = 2*panel*n + n + size_t(n)*n/64 + (panel+3)*n/2;
     } else if (fused) {
         attention += 15 + (tensor ? 2*digit_count + 5*n : features);
     }
@@ -1923,348 +2133,349 @@ bool run(Workspace& ws, const double* host_p, const double* host_m, const double
     size_t key_offset = (stage_bytes + 63)/64*64;
     ws.reserve(matrices + fields + scratch,
                streamed ? key_offset + features*sizeof(int) : stage_bytes);
-    double* p = ws.data;
-    double* m = p + features;
-    double* q = m + metric_space;
-    double* sums = q + features;
-    // Streamed refinement deposits energy without materializing pooled vectors.
-    double* energy = sums + (streamed ? 0 : features);
-    auto* coords = reinterpret_cast<int64_t*>(energy + n);
-    double* grid = reinterpret_cast<double*>(coords + size_t(2)*n);
-    double* next = grid + (diffuse ? cells : 0);
-    double* scores = grid + fields;
-    cudaStream_t stream = ws.compute;
-    // Clear the field while the first projections are queued. The upload
-    // stream will also carry coordinates before the deposit.
-    if (diffuse) check(cudaMemsetAsync(grid, 0, cells * sizeof(double), ws.upload));
+    auto execute = [&](GridPacker* early_field, const GridPacker* early_features) {
+        double* p = ws.data;
+        double* m = p + features;
+        double* q = m + metric_space;
+        double* sums = q + features;
+        // Streamed refinement deposits energy without materializing pooled vectors.
+        double* energy = sums + (streamed ? 0 : features);
+        auto* coords = reinterpret_cast<int64_t*>(energy + n);
+        double* grid = reinterpret_cast<double*>(coords + size_t(2)*n);
+        double* next = grid + (diffuse ? cells : 0);
+        double* scores = grid + fields;
+        cudaStream_t stream = ws.compute;
+        // Clear the field while the first projections are queued. The upload
+        // stream will also carry coordinates before the deposit.
+        if (diffuse) check(cudaMemsetAsync(grid, 0, cells * sizeof(double), ws.upload));
 
-    // Stagger the score strips so the early projections start sooner.
-    // Each interior boundary ends at a full 128-row tile.
-    // With few rows the launch overhead dominates the overlap.
-    int uploads = 1;
-    if (!streamed && !width && particles >= 2048) uploads = tensor ? 4 : 2;
-    auto end_of_group = [&](int group) {
-        if (group == uploads) return n;
-        constexpr int cuts[] = {4, 7, 11};
-        int tiles = tensor ? (n/128*cuts[group-1] + 8)/16 : (n/128)*3/5;
-        return tiles * 128;
-    };
-    int first_upload = end_of_group(1);
-    int copied = std::min(particles, first_upload);
-    if (streamed) {
-        // Copy M and coordinates first. Each 64-word-aligned slice
-        // overlaps conversion of the following slice on the host.
-        int* host = reinterpret_cast<int*>(ws.staging + key_offset);
-        int* device = reinterpret_cast<int*>(scores);
-        check(cudaMemcpyAsync(m, host_m, metric * sizeof(double), cudaMemcpyHostToDevice, stream));
-        check(cudaMemcpyAsync(coords, host_coords, particles * 2 * sizeof(int64_t),
-                              cudaMemcpyHostToDevice, ws.upload));
-        constexpr int slices = 6;
-        int words = copied * d;
-        int slice = (words + slices * 64 - 1) / (slices * 64) * 64;
-        for (int first = 0; first < words; first += slice) {
-            int length = std::min(slice, words - first);
-            pack_features(host_p + first, host + first, length);
-            check(cudaMemcpyAsync(device + first, host + first, length * sizeof(int),
-                                  cudaMemcpyHostToDevice, stream));
-        }
-        expand_keys<<<(words + 255) / 256, 256, 0, stream>>>(device, p, words);
-    } else {
-        check(cudaMemcpyAsync(p, host_p, size_t(copied) * d * sizeof(double), cudaMemcpyHostToDevice,
-                              stream));
-    }
-    if (copied < first_upload) {
-        check(cudaMemsetAsync(p + size_t(copied)*d, 0,
-                              size_t(first_upload-copied)*d*sizeof(double), stream));
-    }
-    if (!streamed) {
-        check(cudaMemcpyAsync(m, host_m, metric * sizeof(double), cudaMemcpyHostToDevice, stream));
-    }
-
-    // Use the column-major cuBLAS view of row-major P and M to form Q = P M / sqrt(d).
-    const double scale = 1.0 / std::sqrt(double(d));
-    const double one = 1.0, zero = 0.0;
-    int particle_blocks = (size_t(particles) + threads/warp - 1) / (threads/warp);
-    int* range_error = nullptr;
-    if (compact || fused) {
-        range_error = reinterpret_cast<int*>(grid + (diffuse ? 2*cells : 0));
-        check(cudaMemsetAsync(range_error, 0, sizeof(int), stream));
-    }
-    double* extra = fused && !streamed ? scores + size_t(rows)*n + 16 : nullptr;
-    TensorChecks bounds{};
-    // With materialized weights, each block covers 64 queries. For a
-    // 64-column panel switch to cuBLAS beyond 120 blocks on 80 V100 SMs.
-    int panel = (d+15)/16*16;
-    bool packed = tensor && !streamed && d <= 96 && (panel != 64 || n/64 <= 120);
-    double* padded = nullptr;
-    double* partials = nullptr;
-    if (packed) {
-        // The first half of the tile holds weights. The second half
-        // holds padded features, if needed, and the partial vectors
-        // for every row. Even 768 rows allow three 96-wide partitions
-        // plus one padded copy of the features.
-        int padding = panel != d;
-        int capacity = rows / 2 / panel - padding;
-        // Limit the cost of the final reduction while filling the SMs.
-        int waves = panel == 64 ? 6 : 8;
-        int target = (waves*80*64 + rows/2) / rows;
-        bounds.partitions = std::clamp(target, 1, std::min(16, capacity));
-        bounds.panel = panel;
-        bounds.stride = n*panel;
-        padded = scores + size_t(rows)*n/2;
-        partials = padded + padding*bounds.stride;
-        bounds.partials = partials;
-    }
-    if (tensor && !streamed) {
-        // Aligned padding after the weight tile holds the two maxima
-        // across all upload groups and the count of rows to repair.
-        bounds.state = reinterpret_cast<TensorState*>(scores + size_t(rows)*n);
-        bounds.squares = extra;
-        // Reuse the score tile only after all value products have read it.
-        bounds.repair_rows = reinterpret_cast<int*>(scores);
-        bounds.repair_limit = n/8;
-        bounds.queries = reinterpret_cast<QueryError*>(extra + n);
-        bounds.precision_factor = factor / (2.0 * budget.proportional);
-        check(cudaMemsetAsync(bounds.state, 0, sizeof(TensorState), stream));
-        check(cudaMemsetAsync(bounds.squares, 0, n*sizeof(double), stream));
-    }
-    double* query_scale = tensor && !streamed ? extra + 3*n : nullptr;
-    double* key_scale = tensor && !streamed ? query_scale + n : nullptr;
-    auto* query_parts = tensor && !streamed ? reinterpret_cast<uint2*>(key_scale + n) : nullptr;
-    auto* key_parts = tensor && !streamed ? query_parts + digit_count : nullptr;
-    if (fused) check(cudaMemsetAsync(energy, 0, n*sizeof(double), stream));
-    auto project = [&](int offset, int count) {
-        const double* part = p + size_t(offset)*d;
-        if (fused && !tensor) {
-            // Project straight into feature-major Q, with adjacent particles
-            // contiguous. Only the keys need a separate transpose.
-            check(cublasDgemm(ws.blas, CUBLAS_OP_T, CUBLAS_OP_T, count, d, d,
-                              &scale, part, d, m, d, &zero, q+offset, n));
-            dim3 blocks((d+31)/32, count/32);
-            transpose_tile<<<blocks, dim3(32, 8), 0, stream>>>(part, extra+offset, n, d);
-        } else {
-            check(cublasDgemm(ws.blas, CUBLAS_OP_N, CUBLAS_OP_N, d, count, d,
-                              &scale, m, d, part, d, &zero, q+size_t(offset)*d, d));
-            if (tensor && !streamed) {
-                pack_tensor_rows<true><<<count/16, 512, 0, stream>>>(
-                    q, query_parts, query_scale, offset, n, d, bounds, range_error);
-                pack_tensor_rows<false><<<count/16, 512, 0, stream>>>(
-                    p, key_parts, key_scale, offset, n, d, bounds, range_error);
-            }
-        }
-    };
-    if (n > 0) project(0, first_upload);
-    if (streamed) {
-        bool concentrated =
-            steps * dt >= 3.0 && dt >= 0.02 && repeated_sites(host_coords, particles, w);
-        float gap = concentrated ? 9.95f : 11.55f;
-        check(cudaEventRecord(ws.uploaded, ws.upload));
-        check(cudaStreamWaitEvent(stream, ws.uploaded));
-        auto apply = [&](auto panel_width) {
-            stream_attention<decltype(panel_width)::value>(stream, scores, p, q, energy, particles, n, d,
-                                                        gap, spread, range_error, coords, grid, w);
+        // Stagger the score strips so the early projections start sooner.
+        // Each interior boundary ends at a full 128-row tile.
+        // With few rows the launch overhead dominates the overlap.
+        int uploads = 1;
+        if (!streamed && !width && particles >= 2048) uploads = tensor ? 4 : 2;
+        auto end_of_group = [&](int group) {
+            if (group == uploads) return n;
+            constexpr int cuts[] = {4, 7, 11};
+            int tiles = tensor ? (n/128*cuts[group-1] + 8)/16 : (n/128)*3/5;
+            return tiles * 128;
         };
-        if (d <= 64)
-            apply(std::integral_constant<int, 64>{});
-        else if (d <= 96)
-            apply(std::integral_constant<int, 96>{});
-        else
-            apply(std::integral_constant<int, 128>{});
-    } else if (width) {
-        const double* keys = grouped ? p : scores;
-        if (!grouped)
-            transpose_features<<<(n+threads-1)/threads, threads, 0, stream>>>(p, scores, n, d, width);
-        switch (width) {
-            case 2: pool_narrow<2>(stream, keys, q, sums, energy, n, d, shift, grouped); break;
-            case 4: pool_narrow<4>(stream, keys, q, sums, energy, n, d, shift, grouped); break;
-            case 8: pool_narrow<8>(stream, keys, q, sums, energy, n, d, shift, grouped); break;
-            case 12: pool_narrow<12>(stream, keys, q, sums, energy, n, d, shift, grouped); break;
-            case 16: pool_narrow<16>(stream, keys, q, sums, energy, n, d, shift, grouped); break;
-            case 20: pool_narrow<20>(stream, keys, q, sums, energy, n, d, shift, grouped); break;
-            case 24: pool_narrow<24>(stream, keys, q, sums, energy, n, d, shift, grouped); break;
-            case 28: pool_narrow<28>(stream, keys, q, sums, energy, n, d, shift, grouped); break;
-            case 32: pool_narrow<32>(stream, keys, q, sums, energy, n, d, shift, grouped); break;
-        }
-    } else if (n > 0) {
-        auto* largest_norm2 = reinterpret_cast<unsigned long long*>(scores + size_t(rows)*n);
-        if (!tensor) check(cudaMemsetAsync(largest_norm2, 0, sizeof(*largest_norm2), stream));
-        auto score = [&](int key, int keys, int query, int queries, double* dest) {
-            if (tensor) {
-                dim3 blocks(keys/64, queries/32);
-                // Each strip starts on a 128-row and 128-key boundary.
-                // In packed storage each key advances 64 words in its panel.
-                auto launch = [&](auto clip, auto compact_weights) {
-                    constexpr bool encode = decltype(compact_weights)::value;
-                    double* tile = encode ? scores + (dest-scores-key)/2 + 32*key : dest;
-                    tensor_weights<decltype(clip)::value, encode><<<blocks, 128, 0, stream>>>(
-                        query_parts + query, key_parts + key, query_scale + query, key_scale + key,
-                        tile, energy + query, bounds.squares + query, n, d, range_error, particles-key);
-                };
-                auto stripe = [&](auto clip) {
-                    if (packed) launch(clip, std::true_type{});
-                    else launch(clip, std::false_type{});
-                };
-                if (key+keys > particles) stripe(std::true_type{});
-                else stripe(std::false_type{});
-                return;
-            }
-            if (fused) {
-                dim3 blocks(keys/64, queries/64);
-                weighted_product<<<blocks, 128, 0, stream>>>(
-                    q+query, extra+key, dest, energy+query, n, d, range_error);
-                return;
-            }
-            check(cublasDgemm(ws.blas, CUBLAS_OP_T, CUBLAS_OP_N, keys, queries, d,
-                              &one, p+size_t(key)*d, d, q+size_t(query)*d, d, &zero, dest, n));
-        };
-        // Complete the upper-left rectangle of available queries and
-        // keys. Each later group adds one column strip and one row strip.
-        int leading = 0;
-        for (int group = 1; group < uploads; ++group) {
-            int current = end_of_group(group);
-            int finish = end_of_group(group + 1);
-            int done = std::min(rows, leading);
-            int added = std::min(rows, current) - done;
-            if (done) score(leading, current-leading, 0, done, scores + leading);
-            if (added) score(0, current, done, added, scores + size_t(done)*n);
-            size_t offset = size_t(current)*d;
-            int copy_end = std::min(particles, finish);
-            check(cudaMemcpyAsync(p + offset, host_p + offset, size_t(copy_end-current)*d*sizeof(double),
+        int first_upload = end_of_group(1);
+        int copied = std::min(particles, first_upload);
+        if (streamed) {
+            // Copy M and coordinates first. Each 64-word-aligned slice
+            // overlaps conversion of the following slice on the host.
+            int* host = reinterpret_cast<int*>(ws.staging.address + key_offset);
+            int* device = reinterpret_cast<int*>(scores);
+            check(cudaMemcpyAsync(m, host_m, metric * sizeof(double), cudaMemcpyHostToDevice, stream));
+            check(cudaMemcpyAsync(coords, host_coords, particles * 2 * sizeof(int64_t),
                                   cudaMemcpyHostToDevice, ws.upload));
-            if (finish > copy_end) {
-                check(cudaMemsetAsync(p + size_t(copy_end)*d, 0,
-                                      size_t(finish-copy_end)*d*sizeof(double), ws.upload));
+            upload_features(ws, early_features, host_p, host, device, p, q, m, scores, particles, n, d);
+        } else {
+            check(cudaMemcpyAsync(p, host_p, size_t(copied) * d * sizeof(double), cudaMemcpyHostToDevice,
+                                  stream));
+        }
+        if (!streamed && copied < first_upload) {
+            check(cudaMemsetAsync(p + size_t(copied)*d, 0,
+                                  size_t(first_upload-copied)*d*sizeof(double), stream));
+        }
+        if (!streamed) {
+            check(cudaMemcpyAsync(m, host_m, metric * sizeof(double), cudaMemcpyHostToDevice, stream));
+        }
+
+        // Use the column-major cuBLAS view of row-major P and M to form Q = P M / sqrt(d).
+        const double scale = 1.0 / std::sqrt(double(d));
+        const double one = 1.0, zero = 0.0;
+        int particle_blocks = (size_t(particles) + threads/warp - 1) / (threads/warp);
+        int* range_error = nullptr;
+        if (compact || fused) {
+            range_error = reinterpret_cast<int*>(grid + (diffuse ? 2*cells : 0));
+            check(cudaMemsetAsync(range_error, 0, sizeof(int), stream));
+        }
+        double* extra = fused && !streamed ? scores + size_t(rows)*n + 16 : nullptr;
+        TensorChecks bounds{};
+        // With materialized weights, each block covers 64 queries. For a
+        // 64-column panel switch to cuBLAS beyond 120 blocks on 80 V100 SMs.
+        int panel = (d+15)/16*16;
+        bool packed = tensor && !streamed && d <= 96 && (panel != 64 || n/64 <= 120);
+        double* padded = nullptr;
+        double* partials = nullptr;
+        if (packed) {
+            // The first half of the tile holds weights. The second half
+            // holds padded features, if needed, and the partial vectors
+            // for every row. Even 768 rows allow three 96-wide partitions
+            // plus one padded copy of the features.
+            int padding = panel != d;
+            int capacity = rows / 2 / panel - padding;
+            // Limit the cost of the final reduction while filling the SMs.
+            int waves = panel == 64 ? 6 : 8;
+            int target = (waves*80*64 + rows/2) / rows;
+            bounds.partitions = std::clamp(target, 1, std::min(16, capacity));
+            bounds.panel = panel;
+            bounds.stride = n*panel;
+            padded = scores + size_t(rows)*n/2;
+            partials = padded + padding*bounds.stride;
+            bounds.partials = partials;
+        }
+        if (tensor && !streamed) {
+            // Aligned padding after the weight tile holds the two maxima
+            // across all upload groups and the count of rows to repair.
+            bounds.state = reinterpret_cast<TensorState*>(scores + size_t(rows)*n);
+            bounds.squares = extra;
+            // Reuse the score tile only after all value products have read it.
+            bounds.repair_rows = reinterpret_cast<int*>(scores);
+            bounds.repair_limit = n/8;
+            bounds.queries = reinterpret_cast<QueryError*>(extra + n);
+            bounds.precision_factor = factor / (2.0 * budget.proportional);
+            check(cudaMemsetAsync(bounds.state, 0, sizeof(TensorState), stream));
+            check(cudaMemsetAsync(bounds.squares, 0, n*sizeof(double), stream));
+        }
+        double* query_scale = tensor && !streamed ? extra + 3*n : nullptr;
+        double* key_scale = tensor && !streamed ? query_scale + n : nullptr;
+        auto* query_parts = tensor && !streamed ? reinterpret_cast<uint2*>(key_scale + n) : nullptr;
+        auto* key_parts = tensor && !streamed ? query_parts + digit_count : nullptr;
+        if (fused) check(cudaMemsetAsync(energy, 0, n*sizeof(double), stream));
+        auto project = [&](int offset, int count) {
+            const double* part = p + size_t(offset)*d;
+            if (fused && !tensor) {
+                // Project straight into feature-major Q, with adjacent particles
+                // contiguous. Only the keys need a separate transpose.
+                check(cublasDgemm(ws.blas, CUBLAS_OP_T, CUBLAS_OP_T, count, d, d,
+                                  &scale, part, d, m, d, &zero, q+offset, n));
+                dim3 blocks((d+31)/32, count/32);
+                transpose_tile<<<blocks, dim3(32, 8), 0, stream>>>(part, extra+offset, n, d);
+            } else {
+                check(cublasDgemm(ws.blas, CUBLAS_OP_N, CUBLAS_OP_N, d, count, d,
+                                  &scale, m, d, part, d, &zero, q+size_t(offset)*d, d));
+                if (tensor && !streamed) {
+                    pack_tensor_rows<true><<<count/16, 512, 0, stream>>>(
+                        q, query_parts, query_scale, offset, n, d, bounds, range_error);
+                    pack_tensor_rows<false><<<count/16, 512, 0, stream>>>(
+                        p, key_parts, key_scale, offset, n, d, bounds, range_error);
+                }
+            }
+        };
+        if (!streamed && n > 0) project(0, first_upload);
+        if (streamed) {
+            bool concentrated =
+                steps * dt >= 3.0 && dt >= 0.02 && repeated_sites(host_coords, particles, w);
+            check(cudaEventRecord(ws.uploaded, ws.upload));
+            check(cudaStreamWaitEvent(stream, ws.uploaded));
+            auto apply = [&](auto panel_width) {
+                stream_attention<decltype(panel_width)::value>(stream, scores, p, q, energy, particles, n, d,
+                                                            concentrated, spread, range_error, coords, grid, w);
+            };
+            if (d <= 64)
+                apply(std::integral_constant<int, 64>{});
+            else if (d <= 96)
+                apply(std::integral_constant<int, 96>{});
+            else
+                apply(std::integral_constant<int, 128>{});
+        } else if (width) {
+            const double* keys = grouped ? p : scores;
+            if (!grouped)
+                transpose_features<<<(n+threads-1)/threads, threads, 0, stream>>>(p, scores, n, d, width);
+            switch (width) {
+                case 2: pool_narrow<2>(stream, keys, q, sums, energy, n, d, shift, grouped); break;
+                case 4: pool_narrow<4>(stream, keys, q, sums, energy, n, d, shift, grouped); break;
+                case 8: pool_narrow<8>(stream, keys, q, sums, energy, n, d, shift, grouped); break;
+                case 12: pool_narrow<12>(stream, keys, q, sums, energy, n, d, shift, grouped); break;
+                case 16: pool_narrow<16>(stream, keys, q, sums, energy, n, d, shift, grouped); break;
+                case 20: pool_narrow<20>(stream, keys, q, sums, energy, n, d, shift, grouped); break;
+                case 24: pool_narrow<24>(stream, keys, q, sums, energy, n, d, shift, grouped); break;
+                case 28: pool_narrow<28>(stream, keys, q, sums, energy, n, d, shift, grouped); break;
+                case 32: pool_narrow<32>(stream, keys, q, sums, energy, n, d, shift, grouped); break;
+            }
+        } else if (n > 0) {
+            auto* largest_norm2 = reinterpret_cast<unsigned long long*>(scores + size_t(rows)*n);
+            if (!tensor) check(cudaMemsetAsync(largest_norm2, 0, sizeof(*largest_norm2), stream));
+            auto score = [&](int key, int keys, int query, int queries, double* dest) {
+                if (tensor) {
+                    dim3 blocks(keys/64, queries/32);
+                    // Each strip starts on a 128-row and 128-key boundary.
+                    // In packed storage each key advances 64 words in its panel.
+                    auto launch = [&](auto clip, auto compact_weights) {
+                        constexpr bool encode = decltype(compact_weights)::value;
+                        double* tile = encode ? scores + (dest-scores-key)/2 + 32*key : dest;
+                        tensor_weights<decltype(clip)::value, encode><<<blocks, 128, 0, stream>>>(
+                            query_parts + query, key_parts + key, query_scale + query, key_scale + key,
+                            tile, energy + query, bounds.squares + query, n, d, range_error, particles-key);
+                    };
+                    auto stripe = [&](auto clip) {
+                        if (packed) launch(clip, std::true_type{});
+                        else launch(clip, std::false_type{});
+                    };
+                    if (key+keys > particles) stripe(std::true_type{});
+                    else stripe(std::false_type{});
+                    return;
+                }
+                if (fused) {
+                    dim3 blocks(keys/64, queries/64);
+                    weighted_product<<<blocks, 128, 0, stream>>>(
+                        q+query, extra+key, dest, energy+query, n, d, range_error);
+                    return;
+                }
+                check(cublasDgemm(ws.blas, CUBLAS_OP_T, CUBLAS_OP_N, keys, queries, d,
+                                  &one, p+size_t(key)*d, d, q+size_t(query)*d, d, &zero, dest, n));
+            };
+            // Complete the upper-left rectangle of available queries and
+            // keys. Each later group adds one column strip and one row strip.
+            int leading = 0;
+            for (int group = 1; group < uploads; ++group) {
+                int current = end_of_group(group);
+                int finish = end_of_group(group + 1);
+                int done = std::min(rows, leading);
+                int added = std::min(rows, current) - done;
+                if (done) score(leading, current-leading, 0, done, scores + leading);
+                if (added) score(0, current, done, added, scores + size_t(done)*n);
+                size_t offset = size_t(current)*d;
+                int copy_end = std::min(particles, finish);
+                check(cudaMemcpyAsync(p + offset, host_p + offset, size_t(copy_end-current)*d*sizeof(double),
+                                      cudaMemcpyHostToDevice, ws.upload));
+                if (finish > copy_end) {
+                    check(cudaMemsetAsync(p + size_t(copy_end)*d, 0,
+                                          size_t(finish-copy_end)*d*sizeof(double), ws.upload));
+                }
+                check(cudaEventRecord(ws.uploaded, ws.upload));
+                check(cudaStreamWaitEvent(stream, ws.uploaded));
+                project(current, finish-current);
+                leading = current;
+            }
+            if (!tensor) {
+                check_scale<<<particle_blocks, threads, 0, stream>>>(
+                    p, n, d, factor, budget.absolute, largest_norm2, range_error, scores + attention - n);
+            }
+            const double* values = p;
+            if (packed && panel != d) {
+                pad_values<<<n/8, dim3(32, 8), 0, stream>>>(p, padded, d, panel);
+                values = padded;
+            }
+            for (int base = 0; base < n; base += rows) {
+                int count = std::min(rows, n - base);
+                size_t first = size_t(base) * d;
+                int partial_rows = base == 0 ? std::min(count, leading) : 0;
+                if (partial_rows)
+                    score(leading, n-leading, base, partial_rows, scores+leading);
+                if (partial_rows < count)
+                    score(0, n, base+partial_rows, count-partial_rows, scores+size_t(partial_rows)*n);
+                if (!fused) {
+                    double* totals = energy + base;
+                    if (n <= 4*threads)
+                        softmax<4><<<count, threads, 0, stream>>>(scores, totals, n);
+                    else if (n <= 8*512)
+                        softmax<8, 512><<<count, 512, 0, stream>>>(scores, totals, n);
+                    else if (n <= 16*512)
+                        softmax<16, 512><<<count, 512, 0, stream>>>(scores, totals, n);
+                    else if (n <= 16*1024)
+                        softmax<16, 1024><<<count, 1024, 0, stream>>>(scores, totals, n);
+                    else if (n <= 24*1024)
+                        softmax<24, 1024><<<count, 1024, 0, stream>>>(scores, totals, n);
+                    else
+                        softmax_long<1024><<<count, 1024, 0, stream>>>(scores, totals, n);
+                }
+                if (packed) {
+                    auto* weights = reinterpret_cast<unsigned*>(scores);
+                    auto* output = partials + size_t(base)*panel;
+                    dim3 blocks(count/64, bounds.partitions);
+                    switch (panel) {
+                        case 48: pool_values<48, 128><<<blocks, 128, 0, stream>>>(weights, values, output, n); break;
+                        case 64: pool_values<64, 128><<<blocks, 128, 0, stream>>>(weights, values, output, n); break;
+                        case 80: pool_values<80, 256><<<blocks, 256, 0, stream>>>(weights, values, output, n); break;
+                        case 96: pool_values<96, 256><<<blocks, 256, 0, stream>>>(weights, values, output, n); break;
+                    }
+                } else {
+                    check(cublasDgemm(ws.blas, CUBLAS_OP_N, CUBLAS_OP_N, d, count, n,
+                                      &one, p, d, scores, n, &zero, sums+first, d));
+                }
+                if (!tensor) {
+                    refine_pool<<<count, threads, 0, stream>>>(
+                        largest_norm2, scores, sums+first, energy+base, p+first, p, m, n, d,
+                        metric_norm2, factor, budget, scores + attention - n, base);
+                }
+            }
+        }
+
+        if (diffuse && !streamed) {
+            if (particles > 0) {
+                check(cudaMemcpyAsync(coords, host_coords, size_t(particles)*2*sizeof(int64_t),
+                                      cudaMemcpyHostToDevice, ws.upload));
             }
             check(cudaEventRecord(ws.uploaded, ws.upload));
             check(cudaStreamWaitEvent(stream, ws.uploaded));
-            project(current, finish-current);
-            leading = current;
         }
-        if (!tensor) {
-            check_scale<<<particle_blocks, threads, 0, stream>>>(
-                p, n, d, factor, budget.absolute, largest_norm2, range_error);
+        if (n > 0 && !streamed) {
+            deposit<<<particle_blocks, threads, 0, stream>>>(
+                sums, coords, energy, diffuse ? grid : nullptr, particles, d, w, bounds, range_error);
         }
-        const double* values = p;
-        if (packed && panel != d) {
-            pad_values<<<n/8, dim3(32, 8), 0, stream>>>(p, padded, d, panel);
-            values = padded;
+        if (tensor && !streamed) {
+            // Allow at most one eighth of the rows to use individual repair.
+            // The list uses one row of the score tile. Up to 129 doubles
+            // per block fit in 86 more rows even for 768 particles.
+            unsigned blocks = std::max(512u, bounds.repair_limit);
+            double* partial = scores + n;
+            split_rows<<<blocks, warp*repair_warps, 0, stream>>>(
+                p, q, partial, particles, d, bounds, range_error);
+            constexpr int rows_per_block = threads/warp;
+            unsigned groups = (bounds.repair_limit + rows_per_block-1) / rows_per_block;
+            finish_rows<<<groups, threads, 0, stream>>>(
+                partial, coords, energy, diffuse ? grid : nullptr, w, bounds,
+                blocks, factor, budget, range_error);
         }
-        for (int base = 0; base < n; base += rows) {
-            int count = std::min(rows, n - base);
-            size_t first = size_t(base) * d;
-            int partial_rows = base == 0 ? std::min(count, leading) : 0;
-            if (partial_rows)
-                score(leading, n-leading, base, partial_rows, scores+leading);
-            if (partial_rows < count)
-                score(0, n, base+partial_rows, count-partial_rows, scores+size_t(partial_rows)*n);
-            if (!fused) {
-                double* totals = energy + base;
-                if (n <= 4*threads)
-                    softmax<4><<<count, threads, 0, stream>>>(scores, totals, n);
-                else if (n <= 8*512)
-                    softmax<8, 512><<<count, 512, 0, stream>>>(scores, totals, n);
-                else if (n <= 16*512)
-                    softmax<16, 512><<<count, 512, 0, stream>>>(scores, totals, n);
-                else if (n <= 16*1024)
-                    softmax<16, 1024><<<count, 1024, 0, stream>>>(scores, totals, n);
-                else if (n <= 24*1024)
-                    softmax<24, 1024><<<count, 1024, 0, stream>>>(scores, totals, n);
-                else
-                    softmax_long<1024><<<count, 1024, 0, stream>>>(scores, totals, n);
-            }
-            if (packed) {
-                auto* weights = reinterpret_cast<unsigned*>(scores);
-                auto* output = partials + size_t(base)*panel;
-                dim3 blocks(count/64, bounds.partitions);
-                switch (panel) {
-                    case 48: pool_values<48, 128><<<blocks, 128, 0, stream>>>(weights, values, output, n); break;
-                    case 64: pool_values<64, 128><<<blocks, 128, 0, stream>>>(weights, values, output, n); break;
-                    case 80: pool_values<80, 256><<<blocks, 256, 0, stream>>>(weights, values, output, n); break;
-                    case 96: pool_values<96, 256><<<blocks, 256, 0, stream>>>(weights, values, output, n); break;
-                }
-            } else {
-                check(cublasDgemm(ws.blas, CUBLAS_OP_N, CUBLAS_OP_N, d, count, n,
-                                  &one, p, d, scores, n, &zero, sums+first, d));
-            }
-            if (!tensor) {
-                refine_pool<<<count, threads, 0, stream>>>(
-                    largest_norm2, scores, sums+first, energy+base, p+first, p, m, n, d,
-                    metric_norm2, factor, budget);
+        if (stage_energy) {
+            // The wait captures this record before band zero reuses the event.
+            // Evolving the grid and returning the energy can then overlap.
+            check(cudaEventRecord(ws.finished[0], stream));
+            check(cudaStreamWaitEvent(ws.download, ws.finished[0]));
+            check(cudaMemcpyAsync(ws.staging.address + energy_offset, energy, particles*sizeof(double),
+                                  cudaMemcpyDeviceToHost, ws.download));
+        }
+        if (!diffuse) {
+            std::memcpy(out, host_grid, cells * sizeof(double));
+        } else if (!compact) {
+            evolve_double(stream, host_grid, out, grid, next, h, w, steps, dt);
+        } else {
+            auto evolve = [&](GridPacker* packer) {
+                return evolve_bands(ws, host_grid, out, grid, reinterpret_cast<float*>(next),
+                                    scores, h, w, steps, dt, bands, use24, pinned, packer, coords,
+                                    streamed ? particles : 0);
+            };
+            bool success = evolve(early_field);
+            if (!success) {
+                // A range or precision check requested a full-precision retry.
+                check(cudaStreamSynchronize(stream));
+                return false;
             }
         }
-    }
-
-    if (diffuse && !streamed) {
-        if (particles > 0) {
-            check(cudaMemcpyAsync(coords, host_coords, size_t(particles)*2*sizeof(int64_t),
-                                  cudaMemcpyHostToDevice, ws.upload));
+        check(cudaGetLastError());
+        if (stage_energy) {
+            // The last completed download covers both the energy and range flag.
+            std::memcpy(host_energy, ws.staging.address + energy_offset, particles*sizeof(double));
+            return true;
         }
-        check(cudaEventRecord(ws.uploaded, ws.upload));
-        check(cudaStreamWaitEvent(stream, ws.uploaded));
-    }
-    if (n > 0 && !streamed) {
-        deposit<<<particle_blocks, threads, 0, stream>>>(
-            sums, coords, energy, diffuse ? grid : nullptr, particles, d, w, bounds, range_error);
-    }
-    if (tensor && !streamed) {
-        // Allow at most one eighth of the rows to use individual repair.
-        // The list uses one row of the score tile. Up to 129 doubles
-        // per block fit in 86 more rows even for 768 particles.
-        unsigned blocks = std::max(512u, bounds.repair_limit);
-        double* partial = scores + n;
-        split_rows<<<blocks, warp*repair_warps, 0, stream>>>(
-            p, q, partial, particles, d, bounds, range_error);
-        constexpr int rows_per_block = threads/warp;
-        unsigned groups = (bounds.repair_limit + rows_per_block-1) / rows_per_block;
-        finish_rows<<<groups, threads, 0, stream>>>(
-            partial, coords, energy, diffuse ? grid : nullptr, w, bounds,
-            blocks, factor, budget, range_error);
-    }
-    if (stage_energy) {
-        // The wait captures this record before band zero reuses the event.
-        // Evolving the grid and returning the energy can then overlap.
-        check(cudaEventRecord(ws.finished[0], stream));
-        check(cudaStreamWaitEvent(ws.download, ws.finished[0]));
-        check(cudaMemcpyAsync(ws.staging + energy_offset, energy, particles*sizeof(double),
-                              cudaMemcpyDeviceToHost, ws.download));
-    }
-    if (!diffuse) {
-        std::memcpy(out, host_grid, cells * sizeof(double));
-    } else if (!compact) {
-        evolve_double(stream, host_grid, out, grid, next, h, w, steps, dt);
-    } else {
-        auto evolve = [&](const GridPacker* packer) {
-            return evolve_bands(ws, host_grid, out, grid, reinterpret_cast<float*>(next),
-                                scores, h, w, steps, dt, bands, use24, pinned, packer, coords,
-                                streamed ? particles : 0);
-        };
-        bool parallel = use24 && bands > 1 && cells >= 16*features;
-        bool success = parallel ? pack_while_running(host_grid, ws.staging, cells, evolve)
-                                : evolve(nullptr);
-        if (!success) {
-            // A range or precision check requested a full-precision retry.
-            check(cudaStreamSynchronize(stream));
-            return false;
+        check(cudaMemcpyAsync(host_energy, energy, particles * sizeof(double), cudaMemcpyDeviceToHost, stream));
+        int retry = 0;
+        // The 24-bit grid path checks this flag after downloading its last band.
+        if (range_error && !use24)
+            check(cudaMemcpyAsync(&retry, range_error, sizeof(int), cudaMemcpyDeviceToHost, stream));
+        check(cudaStreamSynchronize(stream));
+        if (retry) return false;
+        if (!diffuse) {
+            for (int i = 0; i < particles; ++i)
+                out[host_coords[2*i] * w + host_coords[2*i+1]] += host_energy[i];
         }
-    }
-    check(cudaGetLastError());
-    if (stage_energy) {
-        // The last completed download covers both the energy and range flag.
-        std::memcpy(host_energy, ws.staging + energy_offset, particles*sizeof(double));
         return true;
+    };
+    if (use24 && (streamed || (bands > 1 && (cells >= 16*features || cells >= (1 << 20))))) {
+        int* keys = streamed ? reinterpret_cast<int*>(ws.staging.address + key_offset) : nullptr;
+        // Packed downloads use the same host buffer as the input.
+        // Recycle only when every band will go directly to its output.
+        bool direct = pinned && (ws.download_rate == 0. || ws.download_rate >= 8.);
+        bool recycle = !ws.staging.registered && direct && steps >= 48 &&
+                       cells >= GridPacker::slots * GridPacker::chunk_cells;
+        return team_run(host_grid, ws.staging.address, cells, host_p, keys,
+                        streamed ? particles*d : 0, recycle, execute);
     }
-    check(cudaMemcpyAsync(host_energy, energy, particles * sizeof(double), cudaMemcpyDeviceToHost, stream));
-    int retry = 0;
-    // The 24-bit grid path checks this flag after downloading its last band.
-    if (range_error && !use24)
-        check(cudaMemcpyAsync(&retry, range_error, sizeof(int), cudaMemcpyDeviceToHost, stream));
-    check(cudaStreamSynchronize(stream));
-    if (retry) return false;
-    if (!diffuse) {
-        for (int i = 0; i < particles; ++i)
-            out[host_coords[2*i] * w + host_coords[2*i+1]] += host_energy[i];
-    }
-    return true;
+    return execute(nullptr, nullptr);
 }
 
 }  // namespace

@@ -1,11 +1,83 @@
 # LegacyFlow performance review
 
-**v16 is the current submission.** I compared it with v15 (`a95fa64`)
+**v17 is the current submission.** I compared it with v16 (`b01d8b9`)
 using fresh inputs, including transfers and synchronization in each call.
 
-[v16 experiments](#v16-experiments) · [v15 experiments](#v15-experiments) ·
+[v17 experiments](#v17-experiments) · [v16 experiments](#v16-experiments) ·
+[v15 experiments](#v15-experiments) ·
 [v14 experiments](#v14-experiments) · [v13 measurements](#matched-measurements) ·
 [Public timing variability](#public-timing-variability) · [v12 implementation](#v12-implementation-details)
+
+## v17 experiments
+
+### Three-workload checkpoint
+
+I repeated the v16 synthetic suites below on the same V100 PCIe ×16
+with four vCPUs and 8 GiB. Each run warmed all three workloads and
+rotated solvers across 12 rounds with three seeds. I reversed the
+initial order for the second run. Each entry is the median of 24
+three-call totals including transfers and synchronization.
+
+| Synthetic suite | v16 | v17 | Time saved | Faster rounds |
+| --- | ---: | ---: | ---: | ---: |
+| Broad | 14.4786 ms | 12.9541 ms | 10.53% | 23/24 |
+| Irregular | 15.8429 ms | 14.8418 ms | 6.32% | 22/24 |
+| Earlier Primary | 11.2417 ms | 10.2932 ms | 8.44% | 20/24 |
+
+The Broad medians were 12.7760 and 13.0256 ms. Thirteen rounds took
+under 13 ms. These measurements compare implementations on generated
+inputs. Only the organizers can score the private suite.
+
+### Verification
+
+The submitted build passed all four public cases and 7,042 checked
+solver calls on V100, including warmups and repeats. The largest
+elementwise error used 69.60% of the allowed tolerance. The runs
+covered dense deposits, cancellation, outliers, retained NumPy views,
+graph replay and eviction, and retries with one to three OpenMP workers.
+Two builds with simulated graph allocation or staging registration
+failures passed another 258 calls through the fallback paths.
+
+### Implementation and trade-offs
+
+- Two CPU workers convert features and grid cells while the calling
+  thread submits work. The streamed path uploads up to eight row
+  slices, starting an FP64 projection after each pair. The extra
+  events and cuBLAS calls allow overlap with the next upload. A
+  smaller OpenMP team can also run the pipeline.
+- On Linux with two allowed memory nodes and the default policy, a
+  private staging allocation can prefer the other memory controller
+  to spread traffic. Registration and first touch add setup time.
+  With an explicit policy or failed placement, CUDA supplies pinned
+  storage. On fast links with direct output, four 65,536-cell upload
+  slots limit the active CPU working set to 768 KiB. Each additional
+  handshake prevents the CPU from overwriting an unfinished upload.
+- Within each group of 64 keys, a warp ranks squared norms and breaks
+  ties by original index. Visiting the largest keys early tightens
+  the running score cutoff and reduces FP64 work. Sorting costs an
+  extra pass over norms and changes which contributions are rounded.
+  Query order and deposit coordinates stay paired. Every key contributes.
+- A new shared-memory layout reduces bank conflicts. For wide panels
+  with more than a wave of 128-query blocks on 80 V100 SMs, each
+  block takes a consecutive range of 32-key tiles. A query split
+  between blocks needs an extra partial vector and a reduction.
+  Narrower panels can use fewer warps to improve occupancy.
+- The refinement margin grows for lower score variance and larger
+  particle counts. This costs more FP64 products on some irregular
+  inputs. It protects cells where a deposit and a negative background
+  nearly cancel. The guards are empirical. The full retry remains
+  available for range violations and inconsistent row statistics.
+- In the FP64 fallback a rare high-norm key can make a global error
+  estimate too pessimistic. The solver stores squared key norms and
+  tests their softmax-weighted mean. If the estimated error of score j
+  is at most `slope * norm(P[j])`, the first-order error of the
+  weighted numerator scales with `slope * E[norm(P[j])²]`. A margin
+  covers normalization and pooling, with a separate cap on the largest
+  score perturbation. An inconclusive estimate keeps scalar refinement.
+- The diffusion kernel limits register use to allow four resident
+  blocks. Five bands on longer sweeps start downloads earlier at the
+  cost of repeated halo work. The eight-step update and the spatial
+  overlap bound are described in the v16 section.
 
 ## v16 experiments
 

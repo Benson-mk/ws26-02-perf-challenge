@@ -1,16 +1,16 @@
 # Benson-mk — LegacyFlow
 
-**v16 passed all four public cases.** A clean build on a 150 W V100
-PCIe ×4 with four vCPUs and 8 GiB of host memory gave a **1.04 ms**
-median on `public_bench`. The five trials after warmup took 2.97, 2.92,
-1.03, 1.03 and 1.04 ms. Both outputs met the elementwise tolerance
+**v17 passed all four public cases.** A clean build on a 150 W V100
+PCIe ×4 with four vCPUs and 8 GiB of host memory gave a **1.16 ms**
+median on `public_bench`. The five trials after warmup took 4.07, 4.43,
+1.16, 1.10 and 1.04 ms. Both outputs met the elementwise tolerance
 `1e-6 + 1e-5 × abs(reference)`.
 
 On a V100 PCIe ×16, the median time for three synthetic workloads fell
-from **27.5988 ms** with v15 to **13.8196 ms** with v16 across 24 paired
-rounds. Three additional rounds with fresh inputs gave **13.9978 ms**.
+from **14.4786 ms** with v16 to **12.9541 ms** with v17 across 24 paired
+rounds. The two v17 runs measured 12.7760 ms and 13.0256 ms.
 The official leaderboard uses a separate private suite.
-[Measurements, accuracy and trade-offs](REVIEW.md#v16-experiments)
+[Measurements, accuracy and trade-offs](REVIEW.md#v17-experiments)
 
 ## How the solver works
 
@@ -18,15 +18,17 @@ I used `python/3.12-sci` and `cuda/12.4`. The build hook compiles a C++17
 shared library for Volta (`sm_70`) with cuBLAS, OpenMP and AVX2. The
 Python entry point uses `ctypes` and returns two FP64 NumPy arrays.
 
-- **Particle energy** starts with one FP64 projection. For eligible
-  particle sets, the solver streams all query–key pairs through Volta
-  Tensor Cores. It pools low weights as it goes and marks larger weights
+- **Particle energy** starts with an FP64 projection. For eligible
+  particle sets, the solver overlaps projection with upload and visits
+  higher-norm keys early. It streams all query–key pairs through Volta
+  Tensor Cores, pools low weights as it goes and marks larger weights
   in a bitmap. A second kernel recomputes marked scores in FP64, combines
   the two sums and adds each energy to its grid cell with an FP64 atomic.
   Weak peaks and long lists trigger dense evaluation of the row.
 - **Precision checks** cover feature range, key diversity, score range,
   refined weight, deposited energy and the grid near each deposit.
-  Other inputs use the earlier split-product solver or FP64 attention.
+  The margin for FP64 refinement adapts to particle count and estimated
+  score spread. Other inputs use split-product or FP64 attention.
   Failed range checks trigger a full retry from the original arrays.
 - **Diffusion** advances eligible long trajectories eight steps at a
   time. Warps keep four-column strips in registers and exchange boundary
@@ -35,6 +37,8 @@ Python entry point uses `ctypes` and returns two FP64 NumPy arrays.
   bands. Each call uploads fresh inputs and computes every output.
 - **Transfers** overlap CPU packing, GPU computation and downloads.
   The streamed solver sends bounded features in signed fixed point.
+  It can place staging on a second memory controller or recycle four
+  upload slots when large downloads go directly to the result.
   Measured link bandwidth guides the choice between packed grid output
   and direct FP64 downloads. The solver synchronizes before returning.
 
