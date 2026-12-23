@@ -1,12 +1,85 @@
 # LegacyFlow performance review
 
-**v17 is the current submission.** I compared it with v16 (`b01d8b9`)
+**v18 is the current submission.** I compared it with v17 (`72567a7`)
 using fresh inputs, including transfers and synchronization in each call.
 
-[v17 experiments](#v17-experiments) · [v16 experiments](#v16-experiments) ·
+[v18 experiments](#v18-experiments) · [v17 experiments](#v17-experiments) ·
+[v16 experiments](#v16-experiments) ·
 [v15 experiments](#v15-experiments) ·
 [v14 experiments](#v14-experiments) · [v13 measurements](#matched-measurements) ·
 [Public timing variability](#public-timing-variability) · [v12 implementation](#v12-implementation-details)
+
+## v18 experiments
+
+### Three-workload checkpoint
+
+I ran the same generated cases on one 150 W V100 PCIe ×16, with four
+vCPUs and 8 GiB. Each run warmed all three workloads, then rotated the
+solvers across 12 rounds and three seeds. I reversed the initial order
+for the second run. Each entry is the median of 24 three-call totals.
+
+| Synthetic suite | v17 | v18 | Time saved | Faster rounds |
+| --- | ---: | ---: | ---: | ---: |
+| Broad | 12.9154 ms | 11.8438 ms | 8.30% | 23/24 |
+| Irregular | 15.1110 ms | 14.0387 ms | 7.10% | 21/24 |
+| Earlier Primary | 10.6057 ms | 9.7330 ms | 8.23% | 20/24 |
+
+The two Broad runs measured 11.8670 and 11.8305 ms. Sixteen rounds
+finished below 12 ms. On PCIe ×4 the first Broad run went from
+17.1625 to 16.9961 ms and the second from 16.9221 to 16.9434 ms.
+The organizer scores a separate private suite.
+
+In separate Python processes with Slurm placement on ×16, each solver
+ran one warmup and three fresh trials per workload. The median of six
+Broad process medians fell from 12.2235 to 11.9302 ms. The large field
+alone rose from 5.037 to 5.156 ms, while the wide attention call fell
+from 3.682 to 3.385 ms. Timings depend on placement and solver order.
+
+### Repeated features
+
+New tests exposed a weakness in v17. Repeated keys can make rounding
+errors in the light weights accumulate in the same direction. The
+CPU sample missed clusters in 29 of 400 terrain cases and 31 of 448
+cases varying the group size, number of groups and noise. A separate
+NumPy comparison reproduced four failures on five selected inputs.
+
+While expanding features, v18 sums columns 32 apart and collects
+the signs with a warp ballot. It counts two 14-bit subsets of those
+signs across all rows. A bucket reaching 16 rows triggers a full
+retry from the original arrays. Exact repeats share both signatures.
+The test is a heuristic for near repeats. Unrelated rows can collide
+and trigger an expensive retry. The two histograms share storage with
+the second partial result, adding a clear and two atomic adds per row.
+
+### Verification
+
+The v18 build passed all four public cases and 8,273 full solver calls
+including warmups and repeats. The peak error used 69.60% of the
+elementwise tolerance. All 848 terrain and cluster cases passed, as did
+the five independent NumPy comparisons. Tests covered odd widths,
+partial transfers, changing inputs, dense sites, cancellation, periodic
+boundaries, graph reuse and retained output views. Simulating graph
+allocation and staging registration failures added 129 passing calls
+per build, including reduced OpenMP teams.
+
+### Transfers and Tensor Cores
+
+- Two workers convert 256 feature rows at a time into four cached
+  slots, prefetching two input cache lines 96 doubles ahead. The
+  smaller working set adds DMA calls and event waits. Performance
+  depends on the CPU and memory placement. Up to four FP64 projections
+  start as their inputs arrive.
+- Feature and grid uploads reuse the same four events on one stream.
+  Their host regions are disjoint. The caller releases a slot after
+  the preceding copy completes and signals both queues on exit.
+  A single-thread team uses linear storage and larger feature slices.
+- The prefetched Tensor Core loop alternates two shared key tiles.
+  One barrier per tile suffices because the next write targets the
+  other buffer. With eight warps and 128 features, half the leading
+  query vectors move to registers to keep shared storage within 48 KiB.
+  In a profile the wide kernel used 245 registers per thread, up from
+  235. Its time fell from 1.397 to 1.351 ms. The 96-wide panel rose
+  from 1.651 to 1.671 ms.
 
 ## v17 experiments
 

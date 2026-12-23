@@ -107,12 +107,13 @@ bool repeated_sites(const int64_t* coords, int particles, int width) {
 
 // Convert the whole row and record the squared key length during upload.
 __global__ void expand_norms(const int* __restrict__ input, double* __restrict__ output,
-                              float* norms, int first, int count, int d) {
+                              float* norms, unsigned* directions, int first, int count, int d) {
     int local = (blockIdx.x * blockDim.x + threadIdx.x) / warp;
     int lane = threadIdx.x % warp;
     if (local >= count) return;
     int row = first + local;
     float sum = 0.f;
+    float projection = 0.f;
     #pragma unroll
     for (int j = 0; j < 128; j += warp) {
         if (j + lane < d) {
@@ -120,12 +121,24 @@ __global__ void expand_norms(const int* __restrict__ input, double* __restrict__
             double x = double(input[k]) / feature_scale;
             output[k] = x;
             sum += float(x) * float(x);
+            projection += float(x);
         }
     }
     #pragma unroll
     for (int step = 16; step > 0; step /= 2) sum += __shfl_down_sync(0xffffffff, sum, step);
-    if (!lane) norms[row] = sum;
+    unsigned signs = __ballot_sync(0xffffffff, projection < 0.f);
+    if (!lane) {
+        norms[row] = sum;
+        directions[row] = signs;
+    }
 }
+
+// Independent contributions can become coherent when many keys point
+// in the same direction. Screen all rows, even those outside the CPU
+// sample. Exact repetitions always share both projections.
+constexpr unsigned direction_bits = 14;
+constexpr unsigned direction_bins = 1u << direction_bits;
+constexpr unsigned direction_limit = 16;
 
 // Each warp handles 16 queries and streams 32 keys at a time. Every key
 // contributes to the Tensor Core tail or the FP64 sum. One bit per
@@ -249,6 +262,16 @@ __global__ void prepare_pairs(const double* __restrict__ p, const double* __rest
         // deviations leaves the light contributions in FP16 range.
         constexpr float log2e = 0x1.715476p+0f;
         data.bias[row] = fminf(37.f, 2.95f * log2e * spread * sqrtf(q2));
+        if (row < length) {
+            auto* directions = reinterpret_cast<unsigned*>(data.secondary);
+            auto* histogram = directions + length;
+            unsigned signs = directions[row];
+            unsigned lo = signs & (direction_bins - 1);
+            unsigned hi = signs >> (32 - direction_bits);
+            unsigned a = atomicAdd(histogram + lo, 1u);
+            unsigned b = atomicAdd(histogram + direction_bins + hi, 1u);
+            if (a >= direction_limit - 1 || b >= direction_limit - 1) atomicExch(invalid, 1);
+        }
         if (row < length && !(p2 <= 256.f && q2 <= 130.f && max_key < 8.f && max_query <= 4.5f &&
                               max_key * max_key < .5f * p2 && max_query * max_query < .5f * q2))
             atomicExch(invalid, 1);
@@ -276,9 +299,13 @@ template<int dim, int warps, bool partial, bool prefetch>
 __device__ __forceinline__ void stream_range(PairData data, int particles, int n, float gap, int* invalid,
                                         int block, int first, int end) {
     constexpr int vectors = dim / 8;
-    constexpr int query_words = 16 * vectors;
     constexpr int key_words = 2 * 32 * vectors;
-    __shared__ uint4 cache[warps * query_words + key_words];
+    // Alternate the current and prefetched key tiles. With eight warps
+    // at width 128, hold half of each query in registers to fit 48 KiB.
+    constexpr int shared_vectors = (dim == 128 && warps == 8) ? 8 : vectors;
+    constexpr int query_words = 16 * shared_vectors;
+    constexpr int tiles = prefetch ? 2 : 1;
+    __shared__ uint4 cache[warps * query_words + tiles * key_words];
     int lane = threadIdx.x % warp;
     int group = threadIdx.x / warp;
     int row_start = 16 * (block * warps + group);
@@ -313,6 +340,13 @@ __device__ __forceinline__ void stream_range(PairData data, int particles, int n
     const uint4* low = data.query + row_start * 2 * vectors + 16 * vectors;
     #pragma unroll
     for (int f = 0; f < keep; ++f) residual[f] = low[f * 16 + stripe(input_row ^ ((input_row & 8) >> 1), f)];
+    constexpr int extra = vectors - shared_vectors;
+    uint4 high[extra ? extra : 1];
+    #pragma unroll
+    for (int f = shared_vectors; f < vectors; ++f) {
+        int qi = f * 16 + stripe(input_row ^ ((input_row & 8) >> 1), f);
+        high[f - shared_vectors] = data.query[row_start * 2 * vectors + qi];
+    }
     float total[2] = {};
     TensorTile output[dim / 16] = {};
     if constexpr (prefetch) {
@@ -341,7 +375,7 @@ __device__ __forceinline__ void stream_range(PairData data, int particles, int n
         #pragma unroll
         for (int f = 0; f < vectors; ++f) {
             int qi = f * 16 + stripe(input_row ^ ((input_row & 8) >> 1), f);
-            uint4 q = queries[qi];
+            uint4 q = f < shared_vectors ? queries[qi] : high[f - shared_vectors];
             uint4 r = f < keep ? residual[f] : __ldg(low + qi);
             #pragma unroll
             for (int tile = 0; tile < 2; ++tile) {
@@ -427,7 +461,10 @@ __device__ __forceinline__ void stream_range(PairData data, int particles, int n
             }
         }
         if constexpr (prefetch) {
-            __syncthreads();
+            // Other warps may still be reading the current tile.
+            // The barrier at the start of the next tile publishes this one.
+            int next_tile = ((start - first) / 32 + 1) % 2;
+            keys = cache + warps * query_words + next_tile * key_words;
             #pragma unroll
             for (int j = 0; j < per_lane; ++j) keys[threadIdx.x + j * warps * warp] = lookahead[j];
         }
@@ -638,8 +675,12 @@ void stream_attention(cudaStream_t stream, double* scratch, const double* p, con
     data.tail = data.mass + n;
     data.bitmap = reinterpret_cast<unsigned*>(data.tail + n * dim);
     data.norms = reinterpret_cast<float*>(data.bitmap + n*n/32);
-    prepare_pairs<dim><<<n / 8, 256, 0, stream>>>(p, q, data, particles, d, spread, invalid);
+    // During preparation the second partial vector has room for a
+    // direction per particle and two frequency tables. The stream
+    // finishes both tables before reusing this space for split queries.
     data.secondary = data.norms + n;
+    check(cudaMemsetAsync(data.secondary + particles, 0, 2 * direction_bins * sizeof(unsigned), stream));
+    prepare_pairs<dim><<<n / 8, 256, 0, stream>>>(p, q, data, particles, d, spread, invalid);
     data.extra_stats = reinterpret_cast<float2*>(data.secondary + n * dim);
     // Each 8-warp block covers 128 queries. Above one full V100
     // wave, give every SM about the same number of 32-key tiles.

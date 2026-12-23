@@ -9,6 +9,16 @@
 
 namespace {
 
+// Each vector iteration reads two cache lines. Request the upcoming
+// one-use doubles without competing with cached upload slots for L3.
+inline void prefetch_input(const double* input, int i, int end) {
+    constexpr int ahead = 96;
+    if (end - i >= ahead + 16) {
+        __builtin_prefetch(input + i + ahead, 0, 0);
+        __builtin_prefetch(input + i + ahead + 8, 0, 0);
+    }
+}
+
 // Exclude the half-unit that could round to +2 in signed fixed point.
 constexpr double input_limit = 2.0 - 0.5 / input_scale;
 
@@ -52,12 +62,10 @@ bool pack_grid(const double* input, unsigned char* buffer, int count, bool use24
         if (!pack_one(input[i], buffer+3*i)) return false;
 
     const __m128i keep = _mm_setr_epi8(0,1,2, 4,5,6, 8,9,10, 12,13,14, -1,-1,-1,-1);
-    int invalid = 0;
-    #pragma omp parallel if(!omp_in_parallel()) num_threads(4) reduction(|:invalid)
-    {
+    auto convert = [&](int start, int stop) {
         __m128i peaks[4] = {};
-        #pragma omp for schedule(static) nowait
-        for (int i = first; i < end; i += 16) {
+        for (int i = start; i < stop; i += 16) {
+            if (cached) prefetch_input(input, i, stop);
             __m128i group[4];
             for (int j = 0; j < 4; ++j) {
                 __m256d x = _mm256_loadu_pd(input+i+4*j);
@@ -81,11 +89,26 @@ bool pack_grid(const double* input, unsigned char* buffer, int count, bool use24
                 _mm_stream_si128(out+2, c);
             }
         }
-        _mm_sfence();
+        if (!cached) _mm_sfence();
         // Reject magnitudes >= 2^23. Unsigned maxima also catch the
         // INT_MIN result of an invalid or overflowing conversion.
         for (auto peak : peaks)
-            invalid |= !_mm_testz_si128(peak, _mm_set1_epi32(-8388608));
+            if (!_mm_testz_si128(peak, _mm_set1_epi32(-8388608))) return false;
+        return true;
+    };
+    int invalid = 0;
+    if (omp_in_parallel()) {
+        invalid = !convert(first, end);
+    } else {
+        #pragma omp parallel num_threads(4) reduction(|:invalid)
+        {
+            int worker = omp_get_thread_num();
+            int team = omp_get_num_threads();
+            int groups = (end - first) / 16;
+            int start = first + (groups * worker / team) * 16;
+            int stop = first + (groups * (worker + 1) / team) * 16;
+            invalid |= !convert(start, stop);
+        }
     }
     for (int i = end; i < count; ++i)
         if (!pack_one(input[i], buffer+3*i)) return false;
@@ -126,20 +149,30 @@ void expand_grid(const unsigned char* buffer, double* output, int count, bool us
 
 // The pinned staging pointer and every slice start are 16-byte aligned.
 // Fence each producer's non-temporal stores before uploading its slice.
-void pack_features(const double* input, int* packed, int count) {
-    int end = count / 16 * 16;
-    #pragma omp parallel if(!omp_in_parallel()) num_threads(4)
-    {
-        #pragma omp for schedule(static) nowait
-        for (int i = 0; i < end; i += 16) {
-            for (int k = 0; k < 16; k += 4) {
-                __m256d values = _mm256_loadu_pd(input + i + k);
-                __m256d scaled = _mm256_mul_pd(values, _mm256_set1_pd(feature_scale));
-                _mm_stream_si128(reinterpret_cast<__m128i*>(packed + i + k),
-                                 _mm256_cvtpd_epi32(scaled));
-            }
+void pack_features(const double* input, int* packed, int count, bool cached) {
+    auto convert = [&](int i) {
+        for (int k = 0; k < 16; k += 4) {
+            __m256d values = _mm256_loadu_pd(input + i + k);
+            __m256d scaled = _mm256_mul_pd(values, _mm256_set1_pd(feature_scale));
+            __m128i digits = _mm256_cvtpd_epi32(scaled);
+            auto* out = reinterpret_cast<__m128i*>(packed + i + k);
+            if (cached) _mm_store_si128(out, digits);
+            else _mm_stream_si128(out, digits);
         }
-        _mm_sfence();
+    };
+    int end = count / 16 * 16;
+    if (cached) {
+        for (int i = 0; i < end; i += 16) {
+            prefetch_input(input, i, end);
+            convert(i);
+        }
+    } else {
+        #pragma omp parallel num_threads(4)
+        {
+            #pragma omp for schedule(static) nowait
+            for (int i = 0; i < end; i += 16) convert(i);
+            _mm_sfence();
+        }
     }
     for (int i = end; i < count; ++i)
         packed[i] = _mm_cvtsd_si32(_mm_set_sd(input[i] * feature_scale));

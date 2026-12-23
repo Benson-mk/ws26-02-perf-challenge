@@ -1602,39 +1602,42 @@ void advance(cudaStream_t stream, const double* in, Result* out, int rows, int w
         in, out, rows, w, dt, circular, overflow, mixed);
 }
 
-// The CUDA caller consumes one prefix at a time. Each of the other
-// OpenMP threads packs its own 16K cells per stripe, fences the streaming
-// stores inside pack_grid and publishes its prefix. No worker waits for
-// the caller, so a range failure or an exception can safely join the team.
-struct GridPacker {
+// Each producer owns a disjoint stripe of every chunk and publishes a
+// prefix when its stores are visible. A zero window selects linear output.
+// In a ring, the caller releases a slot only after DMA has finished.
+struct UploadPacker {
     struct alignas(64) Progress {
         std::atomic<int> ready{0};
     };
     Progress progress[2];
     int producers = 0;
 
-    // When staging is limited to the main controller, a few cached
-    // chunks reduce host memory traffic. Each slot belongs to the
-    // CPU until its copy is queued and to the GPU until that copy ends.
-    static constexpr int chunk_cells = 65536;
+    static constexpr int grid_cells = 65536;
+    static constexpr int feature_rows = 256;
     static constexpr int slots = Workspace::upload_slots;
-    bool recycle = false;
-    std::atomic<int> available{slots * chunk_cells};
+    const int window;
+    std::atomic<int> available;
     std::atomic<bool> stop{false};
 
-    void pack_slots(const double* input, unsigned char* output, int cells, int worker, int team) {
-        int stride = (chunk_cells + team*64 - 1) / (team*64) * 64;
-        for (int first = 0; first < cells; first += chunk_cells) {
-            while (available.load(std::memory_order_acquire) <= first) {
-                if (stop.load(std::memory_order_acquire)) return;
-                __builtin_ia32_pause();
+    explicit UploadPacker(int size) : window(size), available(slots * size) {}
+
+    template<class Convert>
+    void pack(int size, int worker, int team, Convert convert) {
+        // Both slot sizes split into aligned stripes for one or two producers.
+        int stride = window ? window / team : 32768;
+        int chunk = stride * team;
+        for (int first = 0; first < size; first += chunk) {
+            if (window) {
+                while (available.load(std::memory_order_acquire) <= first) {
+                    if (stop.load(std::memory_order_acquire)) return;
+                    __builtin_ia32_pause();
+                }
             }
             int begin = first + stride * worker;
-            int end = std::min(first + chunk_cells, cells);
+            int end = std::min(first + chunk, size);
             int length = std::min(stride, end - begin);
-            int slot = (first / chunk_cells) % slots;
-            int pos = slot * chunk_cells + worker * stride;
-            if (length > 0 && !pack_grid(input + begin, output + 3*pos, length, true, true)) {
+            int dest = window ? (first / window % slots) * window + worker * stride : begin;
+            if (length > 0 && !convert(begin, dest, length)) {
                 progress[worker].ready.store(-1, std::memory_order_release);
                 return;
             }
@@ -1642,46 +1645,30 @@ struct GridPacker {
         }
     }
 
+    // Release the next slot one chunk early. Features and fields occupy
+    // disjoint host regions. All feature copies have been submitted before
+    // the field can reuse these events on the same upload stream.
+    int next_slot(Workspace& ws, int offset) {
+        int index = offset / window;
+        int slot = index % slots;
+        if (index >= slots - 1) {
+            check(cudaEventSynchronize(ws.copied[(slot + 1) % slots]));
+            available.store(offset + 2 * window, std::memory_order_release);
+        }
+        return slot;
+    }
+
     bool upload_slots(Workspace& ws, unsigned char* device, int& offset, int needed, int cells) {
         while (offset < needed) {
-            int index = offset / chunk_cells;
-            int slot = index % slots;
-            if (index >= slots - 1) {
-                check(cudaEventSynchronize(ws.copied[(slot + 1) % slots]));
-                available.store(std::min(cells, offset + 2*chunk_cells), std::memory_order_release);
-            }
-            int end = std::min(cells, offset + chunk_cells);
+            int slot = next_slot(ws, offset);
+            int end = std::min(cells, offset + window);
             if (!wait_for(end)) return false;
-            check(cudaMemcpyAsync(device + 3*offset, ws.staging.address + 3*slot*chunk_cells,
+            check(cudaMemcpyAsync(device + 3*offset, ws.staging.address + 3*slot*window,
                                   3*(end - offset), cudaMemcpyHostToDevice, ws.upload));
             check(cudaEventRecord(ws.copied[slot], ws.upload));
             offset = end;
         }
         return true;
-    }
-
-    void pack(const double* input, unsigned char* output, int cells, int worker, int team) {
-        constexpr int chunk = 1 << 15;
-        for (int offset = 0; offset < cells; offset += team*chunk) {
-            int first = offset + worker*chunk;
-            int length = std::min(chunk, cells - first);
-            if (length > 0 && !pack_grid(input + first, output + 3*first, length, true)) {
-                progress[worker].ready.store(-1, std::memory_order_release);
-                return;
-            }
-            int end = std::min(cells, offset + team*chunk);
-            progress[worker].ready.store(end, std::memory_order_release);
-        }
-    }
-
-    void convert(const double* input, int* output, int words, int worker, int team) {
-        constexpr int chunk = 1 << 15;
-        for (int offset = 0; offset < words; offset += team * chunk) {
-            int first = offset + worker * chunk;
-            int length = std::min(chunk, words - first);
-            if (length > 0) pack_features(input + first, output + first, length);
-            progress[worker].ready.store(std::min(words, offset + team*chunk), std::memory_order_release);
-        }
     }
 
     bool wait_for(int end) const {
@@ -1699,9 +1686,9 @@ struct GridPacker {
 
 template<class Launch>
 bool team_run(const double* grid, unsigned char* buffer, int cells,
-              const double* keys, int* digits, int words, bool recycle, Launch task) {
-    GridPacker field, features;
-    field.recycle = recycle;
+              const double* keys, int* digits, int words, int d, bool recycle, Launch task) {
+    UploadPacker field(recycle ? UploadPacker::grid_cells : 0);
+    UploadPacker features(words ? UploadPacker::feature_rows * d : 0);
     bool complete = false;
     std::exception_ptr error;
     #pragma omp parallel num_threads(3)
@@ -1715,25 +1702,34 @@ bool team_run(const double* grid, unsigned char* buffer, int cells,
             } catch (...) {
                 error = std::current_exception();
             }
+            // Either ring can be full if the caller exits on a retry or exception.
+            features.stop.store(true, std::memory_order_release);
             field.stop.store(true, std::memory_order_release);
         } else {
-            if (words) features.convert(keys, digits, words, worker, team);
-            if (recycle) field.pack_slots(grid, buffer, cells, worker, team);
-            else field.pack(grid, buffer, cells, worker, team);
+            if (words) {
+                features.pack(words, worker, team, [&](int src, int dst, int size) {
+                    pack_features(keys + src, digits + dst, size, true);
+                    return true;
+                });
+            }
+            field.pack(cells, worker, team, [&](int src, int dst, int size) {
+                return pack_grid(grid + src, buffer + 3*dst, size, true, recycle);
+            });
         }
     }
     if (error) std::rethrow_exception(error);
     return complete;
 }
 
-// Transfer up to eight slices and project each pair as soon as it arrives.
-// Every interior slice contains complete 128-row tiles. Only the last
-// projection consumes the zero-padded rows.
-void upload_features(Workspace& ws, const GridPacker* producer, const double* input,
+// Short transfers keep the CPU's working set small. Batch them into
+// at most four FP64 projections, padding only the last one. Without a
+// worker team, pack directly into up to eight larger slices.
+void upload_features(Workspace& ws, UploadPacker* producer, const double* input,
                      int* host, int* device, double* p, double* q, const double* m,
                      double* scratch, int particles, int n, int d) {
-    constexpr int slices = 8;
-    int rows_per_slice = (n / 128 + slices - 1) / slices * 128;
+    int tiles = n / 128;
+    int rows_per_slice = producer ? UploadPacker::feature_rows : (tiles + 7) / 8 * 128;
+    int rows_per_projection = (tiles + 3) / 4 * 128;
     int panel = (d + 31) / 32 * 32;
     auto* norms = reinterpret_cast<float*>(scratch + (2*panel + 1)*n + n*n/64);
     const double scale = 1.0 / std::sqrt(double(d));
@@ -1743,18 +1739,26 @@ void upload_features(Workspace& ws, const GridPacker* producer, const double* in
         int end = std::min(particles, first + rows_per_slice);
         int words = (end - first) * d;
         int offset = first * d;
-        if (producer) producer->wait_for(end * d);
-        else pack_features(input + offset, host + offset, words);
-        check(cudaMemcpyAsync(device + offset, host + offset, words * sizeof(int),
+        int slot = 0;
+        int source = offset;
+        if (producer) {
+            slot = producer->next_slot(ws, offset);
+            producer->wait_for(end * d);
+            source = slot * producer->window;
+        } else {
+            pack_features(input + offset, host + offset, words);
+        }
+        check(cudaMemcpyAsync(device + offset, host + source, words * sizeof(int),
                               cudaMemcpyHostToDevice, ws.upload));
+        if (producer) check(cudaEventRecord(ws.copied[slot], ws.upload));
 
         bool last = end == particles;
-        if (!last && end - projected < 2 * rows_per_slice) continue;
+        if (!last && end - projected < rows_per_projection) continue;
         check(cudaEventRecord(ws.uploaded, ws.upload));
         check(cudaStreamWaitEvent(ws.compute, ws.uploaded));
         int count = end - projected;
         expand_norms<<<(count + 7) / 8, 256, 0, ws.compute>>>(
-            device, p, norms, projected, count, d);
+            device, p, norms, reinterpret_cast<unsigned*>(norms + n), projected, count, d);
         if (last && particles < n) {
             check(cudaMemsetAsync(p + particles*d, 0, (n - particles)*d*sizeof(double), ws.compute));
             count += n - particles;
@@ -1767,7 +1771,7 @@ void upload_features(Workspace& ws, const GridPacker* producer, const double* in
 
 bool evolve_bands(Workspace& ws, const double* input, double* output, const double* deposits,
                   float* grid, double* scratch, int h, int w, int steps, double dt,
-                  int bands, bool use24, bool pinned, GridPacker* packer,
+                  int bands, bool use24, bool pinned, UploadPacker* packer,
                   const int64_t* coords, int check_sites) {
     int cells = h * w;
     int bytes = use24 ? 3 : 4;
@@ -1831,7 +1835,7 @@ bool evolve_bands(Workspace& ws, const double* input, double* output, const doub
         int rows = edges[band+1] - row;
         int finish = std::min(h, row + rows + 2*padding) * w;
         int count = finish - uploaded;
-        if (count > 0 && packer && packer->recycle) {
+        if (count > 0 && packer && packer->window) {
             if (!packer->upload_slots(ws, device_input, uploaded, finish, cells)) {
                 check(cudaStreamSynchronize(ws.download));
                 check(cudaStreamSynchronize(ws.upload));
@@ -2133,7 +2137,7 @@ bool run(Workspace& ws, const double* host_p, const double* host_m, const double
     size_t key_offset = (stage_bytes + 63)/64*64;
     ws.reserve(matrices + fields + scratch,
                streamed ? key_offset + features*sizeof(int) : stage_bytes);
-    auto execute = [&](GridPacker* early_field, const GridPacker* early_features) {
+    auto execute = [&](UploadPacker* early_field, UploadPacker* early_features) {
         double* p = ws.data;
         double* m = p + features;
         double* q = m + metric_space;
@@ -2434,7 +2438,7 @@ bool run(Workspace& ws, const double* host_p, const double* host_m, const double
         } else if (!compact) {
             evolve_double(stream, host_grid, out, grid, next, h, w, steps, dt);
         } else {
-            auto evolve = [&](GridPacker* packer) {
+            auto evolve = [&](UploadPacker* packer) {
                 return evolve_bands(ws, host_grid, out, grid, reinterpret_cast<float*>(next),
                                     scores, h, w, steps, dt, bands, use24, pinned, packer, coords,
                                     streamed ? particles : 0);
@@ -2471,9 +2475,9 @@ bool run(Workspace& ws, const double* host_p, const double* host_m, const double
         // Recycle only when every band will go directly to its output.
         bool direct = pinned && (ws.download_rate == 0. || ws.download_rate >= 8.);
         bool recycle = !ws.staging.registered && direct && steps >= 48 &&
-                       cells >= GridPacker::slots * GridPacker::chunk_cells;
+                       cells >= UploadPacker::slots * UploadPacker::grid_cells;
         return team_run(host_grid, ws.staging.address, cells, host_p, keys,
-                        streamed ? particles*d : 0, recycle, execute);
+                        streamed ? particles*d : 0, d, recycle, execute);
     }
     return execute(nullptr, nullptr);
 }

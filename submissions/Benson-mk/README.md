@@ -1,16 +1,16 @@
 # Benson-mk — LegacyFlow
 
-**v17 passed all four public cases.** A clean build on a 150 W V100
-PCIe ×4 with four vCPUs and 8 GiB of host memory gave a **1.16 ms**
-median on `public_bench`. The five trials after warmup took 4.07, 4.43,
-1.16, 1.10 and 1.04 ms. Both outputs met the elementwise tolerance
+**v18 passed all four public cases.** A clean build on a 150 W V100
+PCIe ×16 with four vCPUs and 8 GiB of host memory gave a **0.92 ms**
+median on `public_bench`. The five trials after warmup took 4.13, 2.63,
+0.66, 0.92 and 0.81 ms. Both outputs met the elementwise tolerance
 `1e-6 + 1e-5 × abs(reference)`.
 
 On a V100 PCIe ×16, the median time for three synthetic workloads fell
-from **14.4786 ms** with v16 to **12.9541 ms** with v17 across 24 paired
-rounds. The two v17 runs measured 12.7760 ms and 13.0256 ms.
+from **12.9154 ms** with v17 to **11.8438 ms** with v18 across 24 paired
+rounds. The two v18 runs measured 11.8670 ms and 11.8305 ms.
 The official leaderboard uses a separate private suite.
-[Measurements, accuracy and trade-offs](REVIEW.md#v17-experiments)
+[Measurements, accuracy and trade-offs](REVIEW.md#v18-experiments)
 
 ## How the solver works
 
@@ -29,16 +29,19 @@ Python entry point uses `ctypes` and returns two FP64 NumPy arrays.
   refined weight, deposited energy and the grid near each deposit.
   The margin for FP64 refinement adapts to particle count and estimated
   score spread. Other inputs use split-product or FP64 attention.
-  Failed range checks trigger a full retry from the original arrays.
+  Two direction histograms screen all streamed keys for repeated
+  features. A large bucket or a failed range check triggers a full
+  retry from the original arrays.
 - **Diffusion** advances eligible long trajectories eight steps at a
   time. Warps keep four-column strips in registers and exchange boundary
   rows through shared memory. Shorter or less regular runs use four-step
   patches or the FP64 path. CUDA Graphs reuse launch plans for repeated
   bands. Each call uploads fresh inputs and computes every output.
 - **Transfers** overlap CPU packing, GPU computation and downloads.
-  The streamed solver sends bounded features in signed fixed point.
-  It can place staging on a second memory controller or recycle four
-  upload slots when large downloads go directly to the result.
+  Two CPU workers prefetch input for the cached upload slots. They
+  pack 256 feature rows per slot in signed fixed point. Grid staging
+  can use a second memory controller or recycle four slots when large
+  downloads go directly to the result.
   Measured link bandwidth guides the choice between packed grid output
   and direct FP64 downloads. The solver synchronizes before returning.
 
