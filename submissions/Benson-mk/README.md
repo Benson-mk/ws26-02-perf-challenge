@@ -1,15 +1,16 @@
 # Benson-mk — LegacyFlow
 
-**v15 passed all four public cases.** On a V100 PCIe ×16 with four
-CPUs, the median `public_bench` score across eight fresh processes was
-**0.80 ms** for v15 and **0.85 ms** for v12. The official score uses
-a separate private suite.
+**v16 passed all four public cases.** A clean build on a 150 W V100
+PCIe ×4 with four vCPUs and 8 GiB of host memory gave a **1.04 ms**
+median on `public_bench`. The five trials after warmup took 2.97, 2.92,
+1.03, 1.03 and 1.04 ms. Both outputs met the elementwise tolerance
+`1e-6 + 1e-5 × abs(reference)`.
 
-v15 selects FP64 attention up front when a retry looks likely and
-replays repeated diffusion kernels with CUDA Graphs. On three synthetic
-workloads designed to trigger retries, median time fell 47–62%. Across five
-general suites, times ranged from 0.46% faster to 0.18% slower.
-[Matched timings and trade-offs](REVIEW.md#v15-experiments)
+On a V100 PCIe ×16, the median time for three synthetic workloads fell
+from **27.5988 ms** with v15 to **13.8196 ms** with v16 across 24 paired
+rounds. Three additional rounds with fresh inputs gave **13.9978 ms**.
+The official leaderboard uses a separate private suite.
+[Measurements, accuracy and trade-offs](REVIEW.md#v16-experiments)
 
 ## How the solver works
 
@@ -17,25 +18,25 @@ I used `python/3.12-sci` and `cuda/12.4`. The build hook compiles a C++17
 shared library for Volta (`sm_70`) with cuBLAS, OpenMP and AVX2. The
 Python entry point uses `ctypes` and returns two FP64 NumPy arrays.
 
-- **Particle energy** starts with one projection, reducing the work from
-  `O(N²D²)` to `O(ND² + N²D)`. Eligible inputs use split FP16 Tensor
-  Core products with FP64 score reconstruction, value pooling and
-  normalization. The solver estimates pooled energy from the input scale
-  and metric. It confirms low estimates against all particles and can
-  select FP64 dot products immediately. The solver recomputes
-  sensitive rows before depositing them. A failed range check or more
-  than one eighth of the padded rows needing repair triggers a full retry.
-- **Deposits** at repeated coordinates use FP64 atomic adds. With zero
-  steps or a zero time increment, the CPU adds energies to a grid copy.
-- **Diffusion** advances up to four steps per shared-memory patch. The
-  solver keeps cell centers in FP64 and uses mixed precision for bounded
-  reaction terms. Overlapping bands preserve periodic boundaries.
-  For long bands the solver captures the interior four-step kernels.
-  Each call loads fresh inputs and writes the final group separately.
-- **Transfers** overlap computation using three CUDA streams.
-  The solver packs bounded fields and uses measured bandwidth
-  to select direct FP64 downloads. It reuses released pinned buffers,
-  reads fresh inputs and synchronizes before returning.
+- **Particle energy** starts with one FP64 projection. For eligible
+  particle sets, the solver streams all query–key pairs through Volta
+  Tensor Cores. It pools low weights as it goes and marks larger weights
+  in a bitmap. A second kernel recomputes marked scores in FP64, combines
+  the two sums and adds each energy to its grid cell with an FP64 atomic.
+  Weak peaks and long lists trigger dense evaluation of the row.
+- **Precision checks** cover feature range, key diversity, score range,
+  refined weight, deposited energy and the grid near each deposit.
+  Other inputs use the earlier split-product solver or FP64 attention.
+  Failed range checks trigger a full retry from the original arrays.
+- **Diffusion** advances eligible long trajectories eight steps at a
+  time. Warps keep four-column strips in registers and exchange boundary
+  rows through shared memory. Shorter or less regular runs use four-step
+  patches or the FP64 path. CUDA Graphs reuse launch plans for repeated
+  bands. Each call uploads fresh inputs and computes every output.
+- **Transfers** overlap CPU packing, GPU computation and downloads.
+  The streamed solver sends bounded features in signed fixed point.
+  Measured link bandwidth guides the choice between packed grid output
+  and direct FP64 downloads. The solver synchronizes before returning.
 
 ## Earlier v12 public results
 
@@ -79,9 +80,13 @@ python3 eval.py --solution submissions/Benson-mk/solution.py --suite public --tr
 ## AI usage and checks
 
 I used OpenAI Codex for development, tuning and verification. I also
-tested optimization suggestions from a Claude review. The use of CUDA
-Graphs and input checks in [nooobkevin's submission](https://github.com/nooobkevin/ws26-02-perf-challenge/tree/522523f78bbb067875fe9d679ce1034fe00996ce/submissions/nooobkevin)
-prompted the v15 experiments. I checked
+tested optimization suggestions from a Claude review. I studied
+nooobkevin's use of graphs, input checks, selective attention refinement
+and temporal blocking. I implemented and benchmarked my own variants.
+[Earlier solver](https://github.com/nooobkevin/ws26-02-perf-challenge/tree/522523f78bbb067875fe9d679ce1034fe00996ce/submissions/nooobkevin) ·
+[Later solver](https://github.com/nooobkevin/ws26-02-perf-challenge/tree/8569e9fdf26b12c8c9f0af84ac36cb8d72bbe5c4/submissions/nooobkevin)
+
+I checked
 the supplied hotspot counterexample, two shared-cell cancellation cases,
 large and tied scores, extreme finite values, periodic band boundaries,
 odd dimensions, long trajectories, zero steps and retained output views.

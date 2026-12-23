@@ -11,3 +11,8 @@ constexpr int input_scale = 1 << 22;
 
 bool pack_grid(const double* input, unsigned char* buffer, int count, bool use24);
 void expand_grid(const unsigned char* buffer, double* output, int count, bool use24);
+
+// Signed fixed point with half-unit error at most 2^-29.
+// The GPU rejects magnitudes of eight, including the overflow sentinel.
+constexpr int feature_scale = 1 << 28;
+void pack_features(const double* input, int* packed, int count);

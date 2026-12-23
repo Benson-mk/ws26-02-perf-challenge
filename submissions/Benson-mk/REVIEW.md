@@ -1,12 +1,190 @@
 # LegacyFlow performance review
 
-**The submission candidate is v15.** It combines the v13 attention
-selector with CUDA Graph replay for long diffusion bands. The comparison
-baseline is v12 (`24cc6fa`).
+**v16 is the current submission.** I compared it with v15 (`a95fa64`)
+using fresh inputs, including transfers and synchronization in each call.
 
-[v15 experiments](#v15-experiments) · [v14 experiments](#v14-experiments) ·
-[v13 measurements](#matched-measurements) ·
+[v16 experiments](#v16-experiments) · [v15 experiments](#v15-experiments) ·
+[v14 experiments](#v14-experiments) · [v13 measurements](#matched-measurements) ·
 [Public timing variability](#public-timing-variability) · [v12 implementation](#v12-implementation-details)
+
+## v16 experiments
+
+### Matched three-workload timings
+
+Each round adds the wall times of three complete calls to `solve`. Each
+table entry is the median of those sums. Jobs 4342, 4346 and 4351 used
+one 150 W V100 PCIe ×16, CPUs 0, 4, 1, 5 and 8 GiB of host memory.
+These are synthetic suites. Only the organizers run the private suite.
+
+| Suite | Paired rounds | v15 | v16 | Time saved |
+| --- | ---: | ---: | ---: | ---: |
+| Broad | 24 | 27.5988 ms | 13.8196 ms | 49.93% |
+| Irregular | 24 | 30.0189 ms | 15.4777 ms | 48.44% |
+| Earlier Primary | 24 | 14.5120 ms | 10.8219 ms | 25.43% |
+| Broad, fresh seeds | 3 | 27.5561 ms | 13.9978 ms | 49.20% |
+| New shapes, fresh seeds | 3 | 28.9814 ms | 13.5211 ms | 53.35% |
+
+The broad suite uses 10,240 particles × 128 features on a 512 × 512
+grid for 10 steps, 1,024 × 32 on 2,048 × 2,048 for 160 steps, and
+8,192 × 64 on 1,511 × 1,523 for 80 steps with repeated deposits.
+Time increments are 0.05, 0.05 and 0.08. Irregular cases vary all
+three shapes, including a 12,179 × 96 particle matrix. The last row
+uses new inputs with 116, 48 and 70 features.
+
+Each 12-round job warmed up, cycled three distinct seeds and varied
+solver order. The initial order reversed between jobs and the number
+of other variants changed. The two broad medians were **13.7238** and
+**14.4723 ms**. v16 beat v15 in all 24 pairs and took under 14 ms in
+14 of them. In job 4351 each timed round used a new seed after a
+separate warmup. Its broad per-workload medians fell from 10.0227,
+10.1770 and 7.3564 ms to 3.8625, 5.8835 and 4.2518 ms. The total
+comes from matched rounds so it can differ from their sum.
+
+### Correctness and repeatability
+
+The timed build (`savemix`) and the clean build (`v16`) have identical
+SHA-256 digests for all seven build inputs. Job 4356 built from a
+clean directory and passed the four public cases. The largest public
+absolute and relative diagnostics were 1.89e-6 and 5.81e-3. Each
+element must satisfy `abs(error) <= 1e-6 + 1e-5 * abs(reference)`.
+
+All **5,321** recorded v16 solves passed. The largest fraction of the
+tolerance used by either output was **69.60%**. The count includes
+warmups and repetitions. It covers the following runs.
+
+| Jobs | Calls | Coverage |
+| --- | ---: | --- |
+| 4341, 4342, 4346, 4351 | 258 | Profiles, matched timings and fresh inputs |
+| 4344 | 784 | Seeds, large deposits, mixed scales and long trajectories |
+| 4345 | 558 | Cancellation, isolated sites, repeated keys and negative pockets |
+| 4348 | 415 | Quantization, feature range and precision boundaries |
+| 4350 | 3,240 | Earlier stress suites, adversarial inputs and unseen shapes |
+| 4353 | 66 | Dispatch thresholds, changed inputs, graph replay and eviction |
+
+The timing harness regenerated inputs, checked input hashes and
+compared both outputs with an independent FP64 NumPy implementation.
+For larger stress sweeps I used a full-precision GPU solver and
+cross-checked it on seven cases against NumPy. I also checked retained
+views, empty inputs and 66 extra calls with graph instantiation forced
+to return an allocation error. Correctness jobs used PCIe and SXM2
+cards. CPU placement, thread counts in child processes and link widths
+can affect timings. The cluster lacked `compute-sanitizer`, so the
+evidence for the memory paths comes from complete calls, including
+unaligned dimensions and output lifetime checks.
+
+### Attention decisions
+
+- v15 materialized weights, reconstructed scores from eight Tensor Core
+  products and pooled in FP64. For eligible distributions v16 pools the
+  light contributions during the score pass and saves one bit per pair
+  for FP64 refinement. A bitmap and a second pass cost memory and
+  gather work. They avoid writing and rereading the full weight matrix.
+  Both passes include every real key exactly once in the final sum.
+- For a component x, take h = half(x), r = x − h and a = 1/8. Encode
+  (h, half(a x + r/a)). Before rounding the second components the two
+  products sum to (1 + a²)xy + (1 + a⁻²)rₓrᵧ. Scaling the query by
+  log₂(e)/(1 + a²) cancels the leading factor. The remaining half
+  rounding and FP32 accumulation are approximate. Two products reduced
+  one wide score kernel from 1.615 to 1.496 ms against three products,
+  while peak tolerance use on Broad rose from 19.32% to 48.30%.
+  Single-product and more aggressive weight variants lost accuracy.
+  A second value product increased register pressure or error in this
+  screen, so the light tail uses FP16 operands and FP32 sums.
+- AVX2 packs features in signed units of 2⁻²⁸ across up to six slices.
+  This halves transfer volume relative to doubles at the cost of CPU
+  work and rounding up to 2⁻²⁹ within range. The fixed-point version
+  improved precision over FP32 uploads at equal size. An out-of-range
+  value or conversion sentinel triggers a retry. The FP64 projection
+  and selected dot products use these quantized inputs.
+- Four warps share a 32-key tile. Saving query residuals in registers
+  and prefetching keys reduced a wide kernel from 1.85 to 1.62 ms.
+  For 96-column panels beyond two waves of blocks this increased time
+  from 2.52 to 3.78 ms, so that path loads residuals on demand.
+  A single shared tile saves space at the cost of a barrier. Interleaved
+  masks, vector loads and groups of 8 or 16 lanes improve the gather
+  at the cost of layout-specific code and zero padding. Rows with a weak
+  peak or more than 4,096 marked pairs evaluate every key in FP64.
+- Sampling 128 key pairs and 256 groups of grid cells limits CPU work
+  but can miss atypical distributions. GPU checks include row norms,
+  score peaks, refined mass, energy range and the mean of a 5 × 6
+  neighborhood around every deposit. I added the local checks after
+  an earlier candidate failed 9 of 280 negative-pocket cases and 49 of
+  84 isolated-site cases. Unfavorable inputs pay for additional work
+  or a full retry. The guards are empirical and cannot certify every
+  possible input.
+- The cutoff follows the running peak with a spread estimate to avoid
+  overfilling the first tile. A gap of 11.55 in log₂ units spends more
+  precision on intermediate weights than faster, less accurate settings.
+  A gap of 9.95 saves work only after checking that at most 16 sites each
+  receive at least 64 particles, with time increment at least 0.02 and
+  total time at least 3. Exact site counting costs a host pass for
+  concentrated inputs. Short horizons and coherent keys keep the more
+  conservative paths. Raising the gap to 13.5 for all cases was slower.
+- Fusing the energy calculation and deposit saves a temporary matrix
+  and a launch. FP64 atomic ordering may vary between runs. The full
+  retry recomputes from the original arrays, so an invalid fast result
+  can cost two evaluations.
+
+### Diffusion and transfer decisions
+
+- Raising the total-time cutoff alone moved an early broad median from
+  27.64 to 25.69 ms. The larger improvement came from advancing eight
+  steps per 128 × 64 tile in registers, keeping 112 × 48 useful cells.
+  Tiles repeat halo work and consume more registers. FP32 state and
+  approximate sine, exponential and reciprocal operations save arithmetic
+  and memory traffic at the cost of rounding. Higher-precision tiles and
+  rational reaction fits cost more in the measured configurations.
+  The sweep is limited to 48–192 steps with total time at most 12,
+  time increment from 1/64 through 1/4, width at least 128, height at
+  least five times the step count and at least 131,072 cells. Larger
+  deposits than 2²⁰ trigger a full retry.
+- Rounding the working pitch to four cells costs up to three spare
+  cells per row. It enabled vector accesses and reduced an irregular
+  kernel from 5.07 to 4.20 ms. An early build faulted on a misaligned
+  scratch base. The final allocation pads the base as well. Graph
+  replay reuses only the launch plan, with the storage and eviction
+  costs described in the v15 section.
+- A 24-row overlap reduces redundant computation at the expense of a
+  small truncation error bounded below. Four bands work well on fast
+  links. Six bands and a smaller initial upload hide more transfer
+  time on slow links, at the cost of more launches. Shorter bands,
+  alternate traversal orders and starting the projection or attention
+  before the full particle upload gave small or inconsistent gains.
+- Direct FP64 downloads into pinned outputs avoid CPU expansion on fast
+  links. Slower links can benefit from packed output despite conversion
+  cost and quantization. Registered raw inputs, extra CPU producers,
+  cached stores, manual prefetch, write-combined staging and alternative
+  output formats gave little benefit or regressed on one link. In job
+  4270, three earlier transfer variants with the same broad grids,
+  eight particles, four features and one update still took 9.37–9.79 ms.
+  The control includes packing, computation, transfers and synchronization.
+  It measures those implementations on these synthetic grids.
+
+### Influence of the 24-row overlap
+
+In exact arithmetic the update is monotone for the supported time
+increments. Its central derivative is at most 1 − 0.75 dt, since the
+reaction derivative is at most 0.05. Each neighbor contributes 0.2 dt.
+After summing horizontal directions, the influence in the vertical
+direction is bounded by a symmetric walk with unnormalized weights
+0.2 dt, 1 − 0.35 dt and 0.2 dt. The total weight is 1 + 0.05 dt.
+A path from a kept cell must travel at least 25 rows to use any value
+outside the overlap. This also covers edge replication at each group
+of eight steps, by stopping at the first exit.
+
+The initial values lie between −2 and 2²⁰ + 2. These constants bound
+later values by monotonicity and the direction of the reaction at
+both extremes. Reflection for the normalized symmetric walk, a
+two-sided exponential tail bound and `1 + x <= exp(x)` give an
+absolute contribution from paths reaching either edge of at most
+
+```text
+4 × (2²⁰ + 4) × exp(12 × (0.05 + 0.4 × (cosh(t) − 1)) − 25 t)
+    <= 2.053 × 10⁻¹⁰    for t = asinh(25 / 4.8).
+```
+
+This bounds the spatial truncation alone. The accuracy checks also
+measure floating-point, quantization and attention errors.
 
 ## v15 experiments
 

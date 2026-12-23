@@ -1,0 +1,571 @@
+#pragma once
+
+// Streamed attention implementation included by kernel.cu after the
+// common warp reductions, bounded_exp and Volta TensorTile primitives.
+
+// Estimate squared scores and the effective rank of the key distribution.
+// The streamed tail relies on many independent contributions. Coherent
+// low-rank inputs and flat scores go through the more precise paths.
+bool diverse_keys(const double* p, int n, int d, double metric_norm2, float& spread) {
+    constexpr int samples = 128;
+    double dot2 = 0., power = 0., norm_product = 0.;
+    double means[128] = {};
+    for (int i = 0; i < samples; ++i) {
+        const double* u = p + ((2 * i + 1) * n / (2 * samples)) * d;
+        const double* v = p + ((i * 104729 + 31) % n) * d;
+        double a = 0., b = 0., dot = 0.;
+        #pragma omp simd reduction(+ : a, b, dot)
+        for (int j = 0; j < d; ++j) {
+            a += u[j] * u[j];
+            b += v[j] * v[j];
+            dot += u[j] * v[j];
+            means[j] += u[j] + v[j];
+        }
+        dot2 += dot * dot;
+        power += a + b;
+        norm_product += a * b;
+    }
+    power /= 2 * samples * d;
+    spread = float(std::sqrt(power));
+    double common = 0.;
+    #pragma omp simd reduction(+ : common)
+    for (int j = 0; j < d; ++j) common += means[j] * means[j];
+    common /= 4 * samples * samples * d;
+    return common < 0.018 * power && norm_product > 0 && dot2 * d < 4. * norm_product &&
+           power * power * metric_norm2 >= 11.5 * d;
+}
+
+// A persistent negative background can cancel a diffused deposit. Look
+// at adjacent cells as well as the average to detect smooth regions.
+bool mixed_background(const double* grid, size_t cells) {
+    constexpr int samples = 256;
+    double sum = 0., square = 0.;
+    for (int i = 0; i < samples; ++i) {
+        // Vary the position within each stratum to avoid sampling a
+        // single column when the stride is a whole number of rows.
+        int location = i * samples + (i * 149 + 79) % samples;
+        size_t first = location * (cells / 8) / (samples * samples) * 8;
+        double local = 0.;
+        #pragma omp simd reduction(+ : local)
+        for (int j = 0; j < 8; ++j) local += grid[first + j];
+        sum += local;
+        square += local * local;
+    }
+    return sum > -0.15 * (8 * samples) && square <= .25 * 64 * samples;
+}
+
+// A pocket of negative values near a deposit can cause cancellation
+// even when the global mean looks safe. Check a 5 by 6 neighborhood
+// per particle once all bands of the fresh input have been uploaded.
+__global__ void check_background(const float* grid, const int64_t* coords, int count,
+                                 int h, int w, bool use24, int* invalid) {
+    int i = (blockIdx.x * blockDim.x + threadIdx.x) / warp;
+    if (i >= count) return;
+    int lane = threadIdx.x % warp;
+    float value = 0.f;
+    if (lane < 30) {
+        int y = int(coords[2 * i]) + lane / 6 - 2;
+        int x = int(coords[2 * i + 1]) + lane % 6 - 2;
+        if (y < 0) y += h;
+        if (x < 0) x += w;
+        if (y >= h) y -= h;
+        if (x >= w) x -= w;
+        int cell = y * w + x;
+        if (use24) {
+            auto* bytes = reinterpret_cast<const unsigned char*>(grid) + 3 * cell;
+            int bits = bytes[0] | (bytes[1] << 8) | (bytes[2] << 16);
+            value = float((bits ^ 0x800000) - 0x800000) / input_scale;
+        } else {
+            value = grid[cell];
+        }
+    }
+    for (int k = 16; k > 0; k >>= 1) value += __shfl_down_sync(0xffffffff, value, k);
+    if (!lane && value < -.82f * 30.f) atomicExch(invalid, 1);
+}
+
+// Use the smaller refinement margin only when every occupied site
+// aggregates many energies. A sample can miss isolated particles.
+bool repeated_sites(const int64_t* coords, int particles, int width) {
+    constexpr int capacity = 32;
+    int cells[capacity] = {};
+    int counts[capacity] = {};
+    int occupied = 0;
+    for (int i = 0; i < particles; ++i) {
+        int position = coords[2 * i] * width + coords[2 * i + 1];
+        unsigned slot = (unsigned(position) * 2654435761u) >> 27;
+        while (counts[slot] && cells[slot] != position) slot = (slot + 1) % capacity;
+        if (!counts[slot]) {
+            if (++occupied > capacity / 2) return false;
+            cells[slot] = position;
+        }
+        ++counts[slot];
+    }
+    for (int count : counts)
+        if (count && count < 64) return false;
+    return true;
+}
+
+__global__ void expand_keys(const int* __restrict__ input, double* __restrict__ output, int count) {
+    int index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index < count) output[index] = double(input[index]) / feature_scale;
+}
+
+// Each warp handles 16 queries and streams 32 keys at a time. Every key
+// contributes to the Tensor Core tail or the FP64 sum. One bit per
+// pair records which keys need refinement in the second pass.
+struct PairData {
+    uint4* query;
+    uint4* key;
+    float* bias;
+    int* values;
+    const int64_t* coords;
+    double* deposits;
+    int width;
+    float* tail;
+    float* mass;
+    unsigned* bitmap;
+};
+
+__device__ __forceinline__ uint2 low_words(uint4 value) { return make_uint2(value.x, value.y); }
+
+__device__ __forceinline__ uint2 high_words(uint4 value) { return make_uint2(value.z, value.w); }
+
+__device__ __forceinline__ unsigned half_pair(float a, float b) {
+    __half2 pair = __floats2half2_rn(a, b);
+    return __half_as_ushort(pair.x) | (unsigned(__half_as_ushort(pair.y)) << 16);
+}
+
+// Interleave four-row groups across the two eight-feature halves of a
+// 16-column panel. This also lets a warp read a fragment transposed.
+__device__ __forceinline__ int stripe(int row, int vector) { return row ^ ((vector & 1) << 2); }
+
+template<int dim>
+__global__ void prepare_pairs(const double* __restrict__ p, const double* __restrict__ q, PairData data,
+                              int length, int d, float spread, int* invalid) {
+    int lane = threadIdx.x % warp;
+    int row = (blockIdx.x * blockDim.x + threadIdx.x) / warp;
+    constexpr int vectors = dim / 8;
+    float q2 = 0.f;
+    float p2 = 0.f;
+    float max_key = 0.f;
+    float max_query = 0.f;
+    #pragma unroll
+    for (int which = 0; which < 2; ++which) {
+        const double* matrix = which ? q : p;
+        uint4* buffer = which ? data.query : data.key;
+        unsigned digits[4] = {}, remainder[4] = {};
+        if (lane < vectors) {
+            #pragma unroll
+            for (int pair = 0; pair < 4; ++pair) {
+                int col = lane * 8 + pair * 2;
+                float a = col < d ? float(matrix[row * d + col]) : 0.f;
+                float b = col + 1 < d ? float(matrix[row * d + col + 1]) : 0.f;
+                if (which) {
+                    q2 += a * a + b * b;
+                    max_query = fmaxf(max_query, fmaxf(fabsf(a), fabsf(b)));
+                    constexpr float alpha = 0.12500000f;
+                    constexpr float conversion = 0x1.715476p+0f / (1.f + alpha * alpha);
+                    a *= conversion;
+                    b *= conversion;
+                } else {
+                    if (d < dim) {
+                        int x = col < d ? __double2int_rn(p[row * d + col] * feature_scale) : 0;
+                        int y = col + 1 < d ? __double2int_rn(p[row * d + col + 1] * feature_scale) : 0;
+                        *reinterpret_cast<int2*>(data.values + row * dim + col) = make_int2(x, y);
+                    }
+                    p2 += a * a + b * b;
+                    max_key = fmaxf(max_key, fmaxf(fabsf(a), fabsf(b)));
+                }
+                __half2 first = __floats2half2_rn(a, b);
+                float2 approx = __half22float2(first);
+                digits[pair] = __half_as_ushort(first.x) | (unsigned(__half_as_ushort(first.y)) << 16);
+                // With h the nearest half and r=x-h, use (h, alpha*x+r/alpha).
+                // Taking the dot product cancels both linear errors, leaving
+                // a product of residuals plus second-component rounding.
+                constexpr float scale = 0.12500000f;
+                constexpr float inverse = 8.00000000f;
+                remainder[pair] = half_pair(scale * a + inverse * (a - approx.x),
+                                            scale * b + inverse * (b - approx.y));
+            }
+            int group = which ? 16 : 32;
+            int dest = (row / group) * (2 * vectors * group) + lane * group + stripe(row % group, lane);
+            buffer[dest] = make_uint4(digits[0], digits[1], digits[2], digits[3]);
+            buffer[dest + vectors * group] =
+                make_uint4(remainder[0], remainder[1], remainder[2], remainder[3]);
+        }
+    }
+    #pragma unroll
+    for (int k = 8; k > 0; k >>= 1) {
+        q2 += __shfl_xor_sync(0xffffffff, q2, k);
+        p2 += __shfl_xor_sync(0xffffffff, p2, k);
+        max_key = fmaxf(max_key, __shfl_xor_sync(0xffffffff, max_key, k));
+        max_query = fmaxf(max_query, __shfl_xor_sync(0xffffffff, max_query, k));
+    }
+    if (!lane) {
+        // Estimate the log2 score spread from the query length and
+        // sampled feature RMS. Scaling weights relative to 2.95 standard
+        // deviations leaves the light contributions in FP16 range.
+        constexpr float log2e = 0x1.715476p+0f;
+        data.bias[row] = fminf(37.f, 2.95f * log2e * spread * sqrtf(q2));
+        if (row < length && !(p2 <= 256.f && q2 <= 130.f && max_key < 8.f && max_query <= 4.5f &&
+                              max_key * max_key < .5f * p2 && max_query * max_query < .5f * q2))
+            atomicExch(invalid, 1);
+    }
+}
+
+// B is a four-key slice of eight consecutive value features.
+__device__ __forceinline__ void mix_values(TensorTile& sum, uint2 a, uint2 b) {
+    asm volatile("mma.sync.aligned.m8n8k4.row.row.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};"
+                 : "+f"(sum.value[0]), "+f"(sum.value[1]), "+f"(sum.value[2]), "+f"(sum.value[3]),
+                   "+f"(sum.value[4]), "+f"(sum.value[5]), "+f"(sum.value[6]), "+f"(sum.value[7])
+                 : "r"(a.x), "r"(a.y), "r"(b.x), "r"(b.y));
+}
+
+// For each register pair, exchange the off-diagonal entries of a two-lane
+// submatrix. The two lanes then have disjoint query rows and all the keys.
+__device__ __forceinline__ uint2 gather_row(unsigned lo, unsigned hi, int lane) {
+    bool second = lane & 2;
+    unsigned other = __shfl_xor_sync(0xffffffff, second ? lo : hi, 2);
+    return second ? make_uint2(other, hi) : make_uint2(lo, other);
+}
+
+template<int dim, int warps, bool partial, bool prefetch>
+__global__ void stream_pairs(PairData data, int particles, int n, float gap, int* invalid) {
+    constexpr int vectors = dim / 8;
+    constexpr int query_words = 16 * vectors;
+    constexpr int key_words = 2 * 32 * vectors;
+    __shared__ uint4 cache[warps * query_words + key_words];
+    int lane = threadIdx.x % warp;
+    int group = threadIdx.x / warp;
+    int row_start = 16 * (blockIdx.x * warps + group);
+    uint4* queries = cache + group * query_words;
+    uint4* keys = cache + warps * query_words;
+    #pragma unroll
+    for (int i = lane; i < query_words; i += warp) queries[i] = data.query[row_start * 2 * vectors + i];
+
+    int upper = (lane >> 2) & 4;
+    int input_row = (lane & 3) + upper + 2 * (lane & 4);
+    int input_key = (lane & 3) + upper + (lane & 8);
+    int first_row = row_start + input_row - (lane & 2);
+    int first_key = (lane & 2) + (lane & 8);
+    float base[2] = {data.bias[first_row], data.bias[first_row + 2]};
+    float peak[2] = {-1.e30f, -1.e30f};
+    // Avoid selecting the whole first tile before seeing a high score.
+    // Mark rows whose measured peak falls well below this estimate
+    // for dense refinement. All cutoffs here are in base-two log space.
+    constexpr float ratio = 3.25f / 2.95f;
+    float pilot[2] = {base[0] * ratio, base[1] * ratio};
+    uint4 residual[vectors];
+    const uint4* low = data.query + row_start * 2 * vectors + 16 * vectors;
+    if constexpr (prefetch) {
+        // Keep the low digits in registers across the entire key loop.
+        #pragma unroll
+        for (int f = 0; f < vectors; ++f) residual[f] = low[f * 16 + stripe(input_row, f)];
+    }
+    float total[2] = {};
+    TensorTile output[dim / 16] = {};
+    if constexpr (prefetch) {
+        #pragma unroll
+        for (int i = threadIdx.x; i < key_words; i += warps * warp) keys[i] = data.key[i];
+    }
+    constexpr int per_lane = key_words / (warps * warp);
+    static_assert(per_lane * warps * warp == key_words);
+    for (int start = 0; start < n; start += 32) {
+        uint4 lookahead[per_lane];
+        if constexpr (prefetch) {
+            // Keep the loads unconditional. The last iteration rereads
+            // the final valid tile and its prefetched copy is discarded.
+            int next = min(n - 32, start + 32) * 2 * vectors;
+            #pragma unroll
+            for (int j = 0; j < per_lane; ++j)
+                lookahead[j] = data.key[next + threadIdx.x + j * warps * warp];
+        } else {
+            __syncthreads();
+            #pragma unroll
+            for (int i = threadIdx.x; i < key_words; i += warps * warp)
+                keys[i] = data.key[start * 2 * vectors + i];
+        }
+        __syncthreads();
+        TensorTile dot[2] = {};
+        #pragma unroll
+        for (int f = 0; f < vectors; ++f) {
+            int qi = f * 16 + stripe(input_row, f);
+            uint4 q = queries[qi];
+            uint4 r = prefetch ? residual[f] : __ldg(low + qi);
+            #pragma unroll
+            for (int tile = 0; tile < 2; ++tile) {
+                int ki = f * 32 + stripe(input_key, f) + tile * 16;
+                uint4 p = keys[ki];
+                uint4 s = keys[ki + 32 * vectors];
+                dot[tile].add(low_words(q), low_words(p));
+                dot[tile].add(high_words(q), high_words(p));
+                dot[tile].add(low_words(r), low_words(s));
+                dot[tile].add(high_words(r), high_words(s));
+            }
+        }
+
+        unsigned selected[2] = {};
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            float best = peak[i];
+            #pragma unroll
+            for (int tile = 0; tile < 2; ++tile) {
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    int idx = 2 * i + (k & 1) + 2 * (k & 2);
+                    float value = dot[tile].value[idx];
+                    int key = start + first_key + tile * 16 + (k & 1) + 2 * (k & 2);
+                    if (partial && key >= particles) value = -1.e30f;
+                    dot[tile].value[idx] = value;
+                    best = fmaxf(best, value);
+                }
+            }
+            best = fmaxf(best, __shfl_xor_sync(0xffffffff, best, 2));
+            best = fmaxf(best, __shfl_xor_sync(0xffffffff, best, 8));
+            peak[i] = best;
+            // After the shift by 15-base, every retained light weight
+            // is below 2^15. Larger weights are recomputed from scratch.
+            float cutoff = fminf(base[i], fmaxf(best, pilot[i]) - gap);
+            float subtotal = 0.f;
+            #pragma unroll
+            for (int tile = 0; tile < 2; ++tile) {
+                #pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    int idx = 2 * i + (k & 1) + 2 * (k & 2);
+                    float score = dot[tile].value[idx];
+                    bool choose = score >= cutoff;
+                    selected[i] |= unsigned(choose) << (tile * 16 + (k & 1) + 2 * (k & 2));
+                    float weight;
+                    asm("ex2.approx.ftz.f32 %0,%1;" : "=f"(weight) : "f"(score + (15.f - base[i])));
+                    if (choose) weight = 0.f;
+                    subtotal += weight;
+                    dot[tile].value[idx] = weight;
+                }
+            }
+            total[i] += subtotal;
+        }
+        // Merge each query's selection bits from the four participating lanes.
+        uint2 combined = gather_row(selected[0], selected[1], lane);
+        unsigned bits = (combined.x | combined.y << 2) << (lane & 8);
+        bits |= __shfl_xor_sync(0xffffffff, bits, 8);
+        if (!(lane & 8)) data.bitmap[row_start * (n / 32) + (input_row / 4) * (n / 32 * 4) + start / 32 * 4 + input_row % 4] = bits;
+
+        #pragma unroll
+        for (int tile = 0; tile < 2; ++tile) {
+            uint2 pair[2];
+            #pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                float* weights = dot[tile].value + k * 4;
+                pair[k] = gather_row(half_pair(weights[0], weights[1]),
+                                     half_pair(weights[2], weights[3]), lane);
+            }
+            #pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                uint2 own = pair[k % 2];
+                uint2 other = make_uint2(__shfl_xor_sync(0xffffffff, own.x, 8),
+                                         __shfl_xor_sync(0xffffffff, own.y, 8));
+                uint2 weight = ((lane & 8) == (k / 2) * 8) ? own : other;
+                #pragma unroll
+                for (int f = 0; f < dim / 16; ++f) {
+                    int vector = 2 * f + ((lane & 8) >> 3);
+                    int row = tile * 16 + k * 4 + (lane & 3);
+                    int idx = vector * 32 + stripe(row, vector);
+                    uint2 values = reinterpret_cast<const uint2*>(keys)[2 * idx + upper / 4];
+                    mix_values(output[f], weight, values);
+                }
+            }
+        }
+        if constexpr (prefetch) {
+            __syncthreads();
+            #pragma unroll
+            for (int j = 0; j < per_lane; ++j) keys[threadIdx.x + j * warps * warp] = lookahead[j];
+        }
+    }
+
+    #pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        int row = first_row + 2 * i;
+        float sum = total[i];
+        sum += __shfl_xor_sync(0xffffffff, sum, 2);
+        sum += __shfl_xor_sync(0xffffffff, sum, 8);
+        if (!(lane & 10)) {
+            data.mass[row] = peak[i] >= pilot[i] - 1.5f ? sum : -1.f;
+            if (row < particles && !(peak[i] < 86.f)) atomicExch(invalid, 1);
+        }
+        #pragma unroll
+        for (int f = 0; f < dim / 16; ++f) {
+            #pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                int index = row * dim + f * 16 + first_key + 4 * j;
+                float* p = output[f].value + 2 * i + 4 * j;
+                *reinterpret_cast<float2*>(data.tail + index) = make_float2(p[0], p[1]);
+            }
+        }
+    }
+}
+
+// One block compacts one row's bitmap. Groups of 8 or 16 lanes
+// reevaluate the selected dot products and pool in FP64, using the
+// fixed-point features. A weak peak or list overflow selects all keys.
+template<int dim, int warps>
+__global__ void finish_pairs(const int* __restrict__ p, const double* __restrict__ q,
+                             double* __restrict__ energy, PairData data, int n, int d, int particles,
+                             int* invalid) {
+    constexpr int lanes = dim == 64 ? 8 : 16;
+    constexpr int pack = dim % (lanes * 4) == 0 ? 4 : 2;
+    constexpr int width = dim / lanes;
+    constexpr int parallel = warp / lanes;
+    int lane = threadIdx.x % warp;
+    int group = threadIdx.x / warp;
+    int row = blockIdx.x;
+    double query[width], pool[width] = {};
+    #pragma unroll
+    for (int j = 0; j < width; ++j) {
+        int f = pack * (lane % lanes + lanes * (j / pack)) + j % pack;
+        // Keep keys as integers for the inner loop. Scale the query once
+        // and scale each partial pooled sum at the end of the block.
+        query[j] = f < d ? q[row * d + f] / feature_scale : 0.;
+    }
+    const unsigned* bitmap = data.bitmap + (row / 4) * (n / 32 * 4) + row % 4;
+    constexpr int limit = 4096;
+    __shared__ unsigned short selected[limit];
+    __shared__ unsigned count;
+    if (!threadIdx.x) count = 0;
+    __syncthreads();
+    for (int tile = threadIdx.x; tile < n / 32; tile += warp * warps) {
+        unsigned mask = bitmap[4 * tile];
+        if (mask) {
+            unsigned next = atomicAdd(&count, __popc(mask));
+            while (mask && next < limit) {
+                selected[next++] = 32 * tile + __ffs(mask) - 1;
+                mask &= mask - 1;
+            }
+        }
+    }
+    __syncthreads();
+    // A dense row can skip the list and pool all keys directly.
+    bool dense = count > limit || data.mass[row] < 0.f;
+    unsigned work = dense ? particles : count;
+    double mass = 0.;
+    #pragma unroll 2
+    for (int batch = group * parallel; batch < work; batch += warps * parallel) {
+        int i = batch + lane / lanes;
+        int col = i < work ? (dense ? i : int(selected[i])) : 0;
+        int key[width];
+        #pragma unroll
+        for (int j = 0; j < width; j += pack) {
+            const int* source = p + col * dim + pack * (lane % lanes) + lanes * j;
+            if constexpr (pack == 4) {
+                int4 value = *reinterpret_cast<const int4*>(source);
+                key[j] = value.x;
+                key[j + 1] = value.y;
+                key[j + 2] = value.z;
+                key[j + 3] = value.w;
+            } else {
+                int2 value = *reinterpret_cast<const int2*>(source);
+                key[j] = value.x;
+                key[j + 1] = value.y;
+            }
+        }
+        double score = 0.;
+        #pragma unroll
+        for (int j = 0; j < width; ++j) score += query[j] * key[j];
+        #pragma unroll
+        for (int k = lanes / 2; k > 0; k >>= 1) score += __shfl_xor_sync(0xffffffff, score, k);
+        // Scores above 86 in log2 units request a retry. The lower
+        // clamp bounds the exponential on negligible negative terms.
+        double weight = bounded_exp(fmin(fmax(score, -61.), 61.));
+        if (i >= work) weight = 0.;
+        mass += weight;
+        #pragma unroll
+        for (int j = 0; j < width; ++j) pool[j] += weight * key[j];
+    }
+
+    __shared__ double partial[warps][dim + 1];
+    #pragma unroll
+    for (int step = lanes; step < warp; step *= 2) {
+        mass += __shfl_xor_sync(0xffffffff, mass, step);
+        #pragma unroll
+        for (int j = 0; j < width; ++j) pool[j] += __shfl_xor_sync(0xffffffff, pool[j], step);
+    }
+    if (lane < lanes) {
+        #pragma unroll
+        for (int j = 0; j < width; ++j) {
+            int f = pack * (lane + lanes * (j / pack)) + j % pack;
+            partial[group][f] = pool[j] / feature_scale;
+        }
+    }
+    if (!lane) partial[group][dim] = mass;
+    __syncthreads();
+    if (group) return;
+    double total = 0.;
+    double scale = dense ? 0. : exp2(double(data.bias[row]) - 15.);
+    double light = data.mass[row] * scale;
+    #pragma unroll
+    for (int j = 0; j < warps; ++j) total += partial[j][dim];
+    total += light;
+    double norm = 0.;
+    #pragma unroll
+    for (int j = 0; j < dim / warp; ++j) {
+        int f = j * warp + lane;
+        double value = scale * data.tail[row * dim + f];
+        #pragma unroll
+        for (int k = 0; k < warps; ++k) value += partial[k][f];
+        if (f < d) norm += value * value;
+    }
+    norm = warp_reduce<false>(norm);
+    if (!lane) {
+        // The streamed result needs both a substantial pooled norm
+        // and at least 40% of its mass in the refined entries.
+        double value = norm / (total * total);
+        if (!(total > 0. && light < .6 * total && value > 3. && value <= 256.)) {
+            atomicExch(invalid, 1);
+            return;
+        }
+        energy[row] = value;
+        int64_t pos = data.coords[2 * row] * data.width + data.coords[2 * row + 1];
+        atomicAdd(data.deposits + pos, value);
+    }
+}
+
+template<int dim>
+void stream_attention(cudaStream_t stream, double* scratch, const double* p, const double* q,
+                      double* energy, int particles, int n, int d, float gap, float spread,
+                      int* invalid, const int64_t* coords, double* deposits, int width) {
+    // The feature upload occupies the first n*dim words. Preparation
+    // repacks partial feature rows with zero padding once p is ready.
+    PairData data;
+    data.coords = coords;
+    data.deposits = deposits;
+    data.width = width;
+    int* packed_keys = reinterpret_cast<int*>(scratch);
+    data.values = packed_keys;
+    data.query = reinterpret_cast<uint4*>(scratch + n * dim / 2);
+    data.key = data.query + n * dim / 4;
+    data.bias = reinterpret_cast<float*>(data.key + n * dim / 4);
+    data.mass = data.bias + n;
+    data.tail = data.mass + n;
+    data.bitmap = reinterpret_cast<unsigned*>(data.tail + n * dim);
+    prepare_pairs<dim><<<n / 8, 256, 0, stream>>>(p, q, data, particles, d, spread, invalid);
+    constexpr int groups = 4;
+    int blocks = n / (groups * 16);
+    // On V100 a third resident 96-column block helps beyond two
+    // waves of 80 blocks. Load query residuals on demand to free registers.
+    auto launch = [&](auto mode) {
+        constexpr bool prefetch = decltype(mode)::value;
+        if (particles == n)
+            stream_pairs<dim, groups, false, prefetch>
+                <<<blocks, 32 * groups, 0, stream>>>(data, particles, n, gap, invalid);
+        else
+            stream_pairs<dim, groups, true, prefetch>
+                <<<blocks, 32 * groups, 0, stream>>>(data, particles, n, gap, invalid);
+    };
+    if (dim == 96 && blocks > 2 * 80)
+        launch(std::false_type{});
+    else
+        launch(std::true_type{});
+    constexpr int count = dim == 64 ? 4 : 8;
+    finish_pairs<dim, count>
+        <<<particles, 32 * count, 0, stream>>>(packed_keys, q, energy, data, n, d, particles, invalid);
+}

@@ -355,7 +355,7 @@ __global__ void direct_pool(const double* __restrict__ columns, const double* __
     }
 }
 
-// Both callers ensure |score| <= 300. Reduce to [-log(2)/2, log(2)/2]
+// Callers ensure |score| <= 300. Reduce to [-log(2)/2, log(2)/2]
 // and evaluate a degree-eight Chebyshev interpolant.
 // On this interval the relative interpolation error is below 2e-12.
 // The narrow path also budgets for rounding and weight normalization.
@@ -648,6 +648,8 @@ struct TensorTile {
             : "r"(a.x), "r"(a.y), "r"(b.x), "r"(b.y));
     }
 };
+
+#include "stream.cuh"
 
 // Keep seven exponent bits and 25 fraction bits for positive weights.
 // On exp([-43,43]) the rounded codes fit and never use the zero reserved
@@ -1147,16 +1149,26 @@ void evolve_double(cudaStream_t stream, const double* input, double* output,
     check(cudaMemcpyAsync(output, grid, cells * sizeof(double), cudaMemcpyDeviceToHost, stream));
 }
 
-// The first output row is offset by 'steps'. This lets us start as soon as the
-// first band and both halos have arrived. Only the final bands wrap vertically.
-__global__ void seed_band(const float* input, const double* deposits, double* temp,
-                          int start, int length, int cells, bool use24) {
+// The last vector may write up to three unused cells. Horizontal reads
+// always wrap at the original width, avoiding those padding cells.
+__host__ __device__ int sweep_stride(int width) { return (width + 3) / 4 * 4; }
+
+// The first output row is offset by the halo width. Computation can
+// begin once the first band and its halos arrive. Only late bands wrap.
+template<class T>
+__global__ void seed_band(const float* input, const double* deposits, T* temp, int start, int length,
+                          int cells, bool use24, int* invalid = nullptr, int width = 0) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= length) return;
     int j = start + i;
     if (j >= cells) j -= cells;
+    if (invalid && !(deposits[j] <= 0x1p20)) atomicExch(invalid, 1);
+    if constexpr (std::is_same_v<T, float>) {
+        int pad = sweep_stride(width) - width;
+        if (pad) i += i / width * pad;
+    }
     if (use24) {
-        const auto* bytes = reinterpret_cast<const unsigned char*>(input) + 3*j;
+        const auto* bytes = reinterpret_cast<const unsigned char*>(input) + 3 * j;
         int bits = bytes[0] | (bytes[1] << 8) | (bytes[2] << 16);
         int value = (bits ^ 0x800000) - 0x800000;
         temp[i] = double(value) / input_scale + deposits[j];
@@ -1284,10 +1296,99 @@ __global__ void step_patch(const double* __restrict__ in, double* __restrict__ o
     }
 }
 
-// The first band shrinks in height as it consumes the halo. Later bands
-// move their starting offset instead. Both use the same pair of buffers.
-void advance_patches(Workspace& ws, double* input, double* output, int row, int rows,
-                     int width, int steps, double dt) {
+// Each warp keeps a strip of four-column vectors in registers. Exchange
+// only the first and last row of each strip via shared memory. The two
+// horizontal endpoints of a vector come from adjacent lanes.
+__device__ __forceinline__ float strip_update(float x, float vertical, float horizontal, float dt) {
+    float wave, tail, inverse;
+    asm("sin.approx.ftz.f32 %0,%1;" : "=f"(wave) : "f"(x));
+    asm("ex2.approx.ftz.f32 %0,%1;" : "=f"(tail) : "f"(-2.88539008178f * x));
+    asm("rcp.approx.ftz.f32 %0,%1;" : "=f"(inverse) : "f"(1.f + tail));
+    float reaction = (0.1f - .2f * inverse) + .05f * wave;
+    return x + dt * (.2f * (vertical + horizontal - 4.f * x) + reaction);
+}
+
+template<int rounds, int span, int groups>
+__global__ void sweep_rows(const float* __restrict__ input, float* __restrict__ output, int rows,
+                           int width, float dt, int updates) {
+    constexpr int inner = 128 - 2 * rounds;
+    constexpr int height = groups * span - 2 * rounds;
+    __shared__ float4 boundary[2][groups][2][32];
+    int lane = threadIdx.x % 32;
+    int group = threadIdx.x / 32;
+    int local_row = group * span;
+    int first = int(blockIdx.y) * height + local_row;
+    int col = int(blockIdx.x) * inner + lane * 4 - rounds;
+    int x0 = col < 0 ? col + width : (col >= width ? col - width : col);
+    int x1 = x0 + 1 >= width ? x0 + 1 - width : x0 + 1;
+    int x2 = x0 + 2 >= width ? x0 + 2 - width : x0 + 2;
+    int x3 = x0 + 3 >= width ? x0 + 3 - width : x0 + 3;
+    float4 cell[span];
+    #pragma unroll
+    for (int i = 0; i < span; ++i) {
+        int row = min(max(first + i - rounds, 0), rows - 1);
+        const float* line = input + row * sweep_stride(width);
+        if (width % 4 == 0 || (col >= 0 && col + 3 < width))
+            cell[i] = *reinterpret_cast<const float4*>(line + x0);
+        else
+            cell[i] = make_float4(line[x0], line[x1], line[x2], line[x3]);
+    }
+    #pragma unroll 2
+    for (int step = 0; step < updates; ++step) {
+        auto& edges = boundary[step % 2];
+        edges[group][0][lane] = cell[0];
+        edges[group][1][lane] = cell[span - 1];
+        __syncthreads();
+        float4 above = edges[max(0, group - 1)][1][lane];
+        float4 below = edges[min(groups - 1, group + 1)][0][lane];
+        #pragma unroll
+        for (int i = 0; i < span; ++i) {
+            float4 center = cell[i];
+            float4 down = i + 1 == span ? below : cell[i + 1];
+            float left = __shfl_up_sync(0xffffffff, center.w, 1);
+            float right = __shfl_down_sync(0xffffffff, center.x, 1);
+            cell[i].x = strip_update(center.x, above.x + down.x, left + center.y, dt);
+            cell[i].y = strip_update(center.y, above.y + down.y, center.x + center.z, dt);
+            cell[i].z = strip_update(center.z, above.z + down.z, center.y + center.w, dt);
+            cell[i].w = strip_update(center.w, above.w + down.w, center.z + right, dt);
+            above = center;
+        }
+    }
+
+    if (lane * 4 < rounds || lane * 4 >= 128 - rounds || col >= width) return;
+    #pragma unroll
+    for (int i = 0; i < span; ++i) {
+        int row = first + i - rounds;
+        if (local_row + i >= rounds && local_row + i < height + rounds && row < rows) {
+            float* out = output + row * sweep_stride(width) + col;
+            *reinterpret_cast<float4*>(out) = cell[i];
+        }
+    }
+}
+
+template<class Result>
+__global__ void output_band(const float* input, Result* output, int cells, int* overflow, int width) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= cells) return;
+    int pad = sweep_stride(width) - width;
+    int pos = pad ? i + (i / width) * pad : i;
+    write_cell(output, i, input[pos], overflow);
+}
+
+constexpr int sweep_rounds = 8;
+constexpr int sweep_span = 8;
+constexpr int sweep_groups = 8;
+constexpr int sweep_rows_out = sweep_span * sweep_groups - 2 * sweep_rounds;
+constexpr int sweep_cols_out = 128 - 2 * sweep_rounds;
+
+bool use_sweeps(int width, int steps, double dt) {
+    return width >= 128 && steps >= 48 && steps <= 192 && dt >= 0.015625;
+}
+
+// The FP32 sweeps evolve a whole band with a fixed overlap. Four-step
+// patches preserve the intermediate boundary rows for the following band.
+void advance_patches(Workspace& ws, double* input, double* output, int row, int rows, int width,
+                     int steps, double dt) {
     PatchGraph::Key key{input, output, row, rows, width, steps, dt};
     for (auto& graph : ws.graphs) {
         if (graph.executable && graph.key == key) {
@@ -1297,12 +1398,27 @@ void advance_patches(Workspace& ws, double* input, double* output, int row, int 
     }
 
     auto enqueue = [&](double* current, double* next) {
-        for (int left = steps-4; left > 0; left -= 4) {
-            int offset = row == 0 ? 0 : (row + 2*left)*width;
-            int active = row == 0 ? rows + 2*left : rows;
-            dim3 blocks((width+23)/24, (active+23)/24);
-            step_patch<<<blocks, dim3(32, 8), 0, ws.compute>>>(
-                current+offset, next+offset, active, width, dt);
+        if (use_sweeps(width, steps, dt)) {
+            auto* in = reinterpret_cast<float*>(current);
+            auto* out = reinterpret_cast<float*>(next);
+            int offset = row * sweep_stride(width);
+            dim3 blocks((width + sweep_cols_out - 1) / sweep_cols_out,
+                        (rows + sweep_rows_out - 1) / sweep_rows_out);
+            for (int left = steps; left > 0; left -= sweep_rounds) {
+                int count = std::min(left, sweep_rounds);
+                sweep_rows<sweep_rounds, sweep_span, sweep_groups>
+                    <<<blocks, 32 * sweep_groups, 0, ws.compute>>>(in + offset, out + offset, rows,
+                                                                   width, float(dt), count);
+                std::swap(in, out);
+            }
+            return;
+        }
+        for (int left = steps - 4; left > 0; left -= 4) {
+            int offset = row == 0 ? 0 : (row + 2 * left) * width;
+            int active = row == 0 ? rows + 2 * left : rows;
+            dim3 blocks((width + 23) / 24, (active + 23) / 24);
+            step_patch<<<blocks, dim3(32, 8), 0, ws.compute>>>(current + offset, next + offset, active,
+                                                               width, dt);
             std::swap(current, next);
         }
     };
@@ -1458,31 +1574,41 @@ bool pack_while_running(const double* input, unsigned char* buffer, int cells, L
 
 bool evolve_bands(Workspace& ws, const double* input, double* output, const double* deposits,
                   float* grid, double* scratch, int h, int w, int steps, double dt,
-                  int bands, bool use24, bool pinned, const GridPacker* packer) {
+                  int bands, bool use24, bool pinned, const GridPacker* packer,
+                  const int64_t* coords, int check_sites) {
     int cells = h * w;
     int bytes = use24 ? 3 : 4;
     auto* device_input = reinterpret_cast<unsigned char*>(grid);
     auto* device_output = reinterpret_cast<unsigned char*>(grid + cells);
     auto* overflow = use24 ? reinterpret_cast<int*>(grid + 2*cells) : nullptr;
-    // Align long bands to the 24 output rows of a patch. More bands
-    // shorten the uncovered tail on slower links but cost extra launches.
-    bool patches = use24 && bands > 1 && steps >= 32 && steps*dt <= 6.0 &&
+    // Align long bands with the useful height of a temporal tile.
+    // More bands shorten the uncovered tail on slower links.
+    bool patches = use24 && bands > 1 && steps >= 32 && steps*dt <= 12.0 &&
                    h + 2*steps <= 24*65535;
+    bool sweep = patches && use_sweeps(w, steps, dt);
+    bool slow_link = ws.download_rate > 0. && ws.download_rate < 4.;
     if (patches) {
         int count = std::clamp(int(std::ceil(std::sqrt(cells/65536.0))), 4, max_bands);
-        if (ws.download_rate > 0.0 && ws.download_rate < 4.0)
-            count = std::max(count, 8);
+        if (slow_link) count = std::max(count, 8);
+        if (sweep) count = slow_link ? 6 : 4;
         bands = std::min(count, h/24);
     }
     bool circular = bands == 1;
-    int padding = circular ? 0 : steps;
+    // At total time <= 12, diffusion across 24 rows has negligible
+    // influence at the allowed deposit scale. See REVIEW.md for the
+    // bound. The wrapped halo on each side is cropped before download.
+    constexpr int sweep_halo = 24;
+    int padding = circular ? 0 : (sweep ? sweep_halo : steps);
 
     // Shorter first and last bands reduce idle time at the ends of a long run.
     int edges[max_bands+1] = {};
     int trim = bands >= 5 && steps >= 64 ? 1 : 0;
     for (int k = 1; k < bands; ++k) {
         int end = int(int64_t(2*k-trim)*h / (2*(bands-trim)));
-        if (patches) end = (end+12)/24*24;
+        if (patches) {
+            int span = sweep ? sweep_rows_out : 24;
+            end = (end+span/2)/span*span;
+        }
         edges[k] = std::clamp(end, edges[k-1]+1, h-(bands-k));
     }
     edges[bands] = h;
@@ -1516,6 +1642,8 @@ bool evolve_bands(Workspace& ws, const double* input, double* output, const doub
             // Aim for at least 384 KiB per transfer. Round the split to
             // a multiple of 64 cells to preserve alignment.
             int chunk = count*bytes >= (768 << 10) ? (count+127)/128*64 : count;
+            if (sweep && !band && count > 131072 && slow_link)
+                chunk = (count+255)/256*64;
             for (int offset = uploaded; offset < finish; offset += chunk) {
                 int length = std::min(finish-offset, chunk);
                 bool valid = packer ? packer->wait_for(offset+length)
@@ -1534,41 +1662,75 @@ bool evolve_bands(Workspace& ws, const double* input, double* output, const doub
             uploaded = finish;
         }
 
-        // With t updates left, earlier bands have written rows [0, row+2*t).
-        // Each four-step tile leaves eight boundary rows for the next band.
-        // Successive writes end eight rows earlier, preserving those rows in
-        // the alternating workspaces. Only the first band needs a full halo.
-        int start = band == 0 ? 0 : row + 2*padding;
-        int length = (row + rows + 2*padding - start)*w;
-        double* current = scratch;
-        double* next = scratch + (h + 2*padding)*w;
-        seed_band<<<(length+threads-1)/threads, threads, 0, ws.compute>>>(
-            grid, deposits, current + start*w, start*w, length, cells, use24);
-        int left = steps;
-        if (patches) {
-            advance_patches(ws, current, next, row, rows, w, steps, dt);
-            // Leave exactly one group for finish_band, including a full
-            // group of four when the step count is divisible by four.
-            int groups = (steps-1)/4;
-            if (groups % 2) std::swap(current, next);
-            left -= groups*4;
-        } else {
-            while (left > 4) {
-                left -= 4;
-                int offset = band == 0 ? 0 : (row + 2*left)*w;
-                int active = band == 0 && !circular ? rows + 2*left : rows;
-                advance<4>(ws.compute, current+offset, next+offset, active, w, dt, circular,
-                           nullptr, steps*dt <= 6.0);
-                std::swap(current, next);
-            }
+        if (check_sites && band == bands - 1) {
+            auto* retry = reinterpret_cast<int*>(grid + 2 * cells);
+            check_background<<<(check_sites + 7) / 8, 256, 0, ws.compute>>>(
+                grid, coords, check_sites, h, w, use24, retry);
         }
-        current += row*w;
+
+        // Each sweep seeds both halos from the uploaded grid. With the
+        // four-step path, earlier bands have already written [0,row+2*t)
+        // at t remaining steps. Leave their boundary rows in place.
+        int start = row;
+        if (!sweep && band > 0) start += 2 * padding;
+        int length = (row + rows + 2 * padding - start) * w;
+        double* current = scratch;
+        int stride = (h + 2 * padding) * (sweep ? sweep_stride(w) : w);
+        double* next = scratch + stride;
+        int left = steps;
+        float* final_cells = nullptr;
+        if (sweep) {
+            // Each FP32 half starts at a float4 boundary. The last,
+            // unpadded FP64 output needs only h rows.
+            auto* initial = reinterpret_cast<float*>(scratch);
+            auto* other = initial + stride;
+            seed_band<<<(length + threads - 1) / threads, threads, 0, ws.compute>>>(
+                grid, deposits, initial + start * sweep_stride(w), start * w, length, cells, use24,
+                overflow, w);
+            advance_patches(ws, current, reinterpret_cast<double*>(other), row, rows + 2 * padding, w,
+                            steps, dt);
+            int groups = (steps + sweep_rounds - 1) / sweep_rounds;
+            final_cells = (groups % 2 ? other : initial) + (row + padding) * sweep_stride(w);
+        } else {
+            seed_band<<<(length + threads - 1) / threads, threads, 0, ws.compute>>>(
+                grid, deposits, current + start * w, start * w, length, cells, use24);
+            if (patches) {
+                advance_patches(ws, current, next, row, rows, w, steps, dt);
+                int groups = (steps - 1) / 4;
+                if (groups % 2) std::swap(current, next);
+                left -= groups * 4;
+            } else {
+                while (left > 4) {
+                    left -= 4;
+                    int offset = band == 0 ? 0 : (row + 2 * left) * w;
+                    int active = band == 0 && !circular ? rows + 2 * left : rows;
+                    advance<4>(ws.compute, current + offset, next + offset, active, w, dt, circular,
+                               nullptr, steps * dt <= 12.0);
+                    std::swap(current, next);
+                }
+            }
+            current += row * w;
+        }
         auto finish_band = [&](auto* result) {
+            if (sweep) {
+                int count = rows * w;
+                output_band<<<(count + threads - 1) / threads, threads, 0, ws.compute>>>(
+                    final_cells, result, count, overflow, w);
+                return;
+            }
             switch (left) {
-                case 1: advance<1>(ws.compute, current, result, rows, w, dt, circular, overflow); break;
-                case 2: advance<2>(ws.compute, current, result, rows, w, dt, circular, overflow); break;
-                case 3: advance<3>(ws.compute, current, result, rows, w, dt, circular, overflow); break;
-                case 4: advance<4>(ws.compute, current, result, rows, w, dt, circular, overflow); break;
+            case 1:
+                advance<1>(ws.compute, current, result, rows, w, dt, circular, overflow);
+                break;
+            case 2:
+                advance<2>(ws.compute, current, result, rows, w, dt, circular, overflow);
+                break;
+            case 3:
+                advance<3>(ws.compute, current, result, rows, w, dt, circular, overflow);
+                break;
+            case 4:
+                advance<4>(ws.compute, current, result, rows, w, dt, circular, overflow);
+                break;
             }
         };
         auto* packed = device_output + bytes*row*w;
@@ -1687,9 +1849,10 @@ bool run(Workspace& ws, const double* host_p, const double* host_m, const double
                    h >= 32 && w >= 32 && cells >= 65536;
     int bands = std::clamp(int((cells + 65535) / 65536), 2, 6);
     if (steps > h/5) bands = 1;
-    // Four updates give 26 output rows per block. CUDA limits grid.y to 65535.
+    // The four-step band kernel outputs 26 rows. The patch and sweep
+    // dispatch below also check their own grid.y limits.
     if (compact && (h + 2*steps > 26 * 65535 || cells > INT32_MAX/4)) compact = false;
-    size_t band_size = compact ? size_t(h + (bands == 1 ? 0 : 2*steps)) * w : 0;
+    size_t band_size = compact ? size_t(h + (bands == 1 ? 0 : 2*steps)) * sweep_stride(w) : 0;
     bool use24 = compact && cells >= (1 << 17);
 
     DepositBudget budget = deposit_budget(host_coords, host_grid, particles, h, w, compact, diffuse);
@@ -1707,11 +1870,19 @@ bool run(Workspace& ws, const double* host_p, const double* host_m, const double
     // The particle error check assumes at most two units of cancellation
     // by a negative input field. Compact grids enforce this while packing.
     // The same budget also covers small grids and zero updates.
-    bool stable = !diffuse || (dt > 0.0 && dt <= 0.25 && steps <= 512 && steps*dt <= 6.0);
+    bool stable = !diffuse || (dt > 0.0 && dt <= 0.25 && steps <= 512 && steps*dt <= 12.0);
     bool tensor = allow_fast_path && stable && budget.proportional >= 0.5*deposit_limit &&
                   d >= 44 && d <= 128 && particles >= 768 && particles <= 65536 &&
                   metric_norm2 >= 0.09*metric && metric_norm2 <= 0.5625*metric &&
                   !prefer_double_product(host_p, particles, d, metric_norm2);
+    float spread = 0.f;
+    // Use the compact pair bitmap only when the score and grid
+    // statistics favor selective refinement. The other Tensor Core
+    // and FP64 paths keep their original, tighter precision checks.
+    bool streamed = tensor && compact && steps * dt >= 0.3 && d >= 56 &&
+                    particles >= 3072 && particles <= 16384 &&
+                    diverse_keys(host_p, particles, d, metric_norm2, spread) &&
+                    mixed_background(host_grid, cells);
     int n = tensor ? (particles+127)/128*128 : particles;
     size_t features = size_t(n) * d;
     size_t metric_space = tensor ? (metric+15)/16*16 : metric;
@@ -1728,22 +1899,36 @@ bool run(Workspace& ws, const double* host_p, const double* host_m, const double
     if (fused) width = 0;
     size_t attention = width ? size_t(width)*n : size_t(rows)*n + 1;
     if (grouped) attention = 0;  // Uses the original P and the sums array.
-    if (fused) attention += 15 + (tensor ? 2*digit_count + 5*n : features);
+    if (streamed) {
+        size_t panel = (d+31)/32*32;
+        // Packed keys, query and key digits, partial output, two floats per
+        // row and one selection bit per query-key pair.
+        attention = 2*panel*n + n + size_t(n)*n/64;
+    } else if (fused) {
+        attention += 15 + (tensor ? 2*digit_count + 5*n : features);
+    }
     size_t scratch = std::max(attention, 2*band_size);
     // Pad the overflow flag to keep the score matrix aligned.
     size_t fields = diffuse ? 2*cells : 0;
     if (compact || fused) fields += 128 / sizeof(double);
+    // Vector loads in the temporal sweep need 16-byte alignment even
+    // when an odd feature or metric count shifts the start of the field.
+    size_t matrices = (streamed ? 2 : 3)*features + metric_space + size_t(3)*n;
+    if (compact) fields += matrices % 2;
     // Leave the grid and its overflow flag intact until the last DMA.
     size_t host_grid_bytes = compact ? (use24 ? cells*3 + sizeof(int) : cells*4) : 0;
     size_t energy_offset = (host_grid_bytes + 63) / 64 * 64;
     bool stage_energy = use24 && particles > 0;
-    ws.reserve(3*features + metric_space + size_t(3)*n + fields + scratch,
-               stage_energy ? energy_offset + particles*sizeof(double) : host_grid_bytes);
+    size_t stage_bytes = stage_energy ? energy_offset + particles*sizeof(double) : host_grid_bytes;
+    size_t key_offset = (stage_bytes + 63)/64*64;
+    ws.reserve(matrices + fields + scratch,
+               streamed ? key_offset + features*sizeof(int) : stage_bytes);
     double* p = ws.data;
     double* m = p + features;
     double* q = m + metric_space;
     double* sums = q + features;
-    double* energy = sums + features;
+    // Streamed refinement deposits energy without materializing pooled vectors.
+    double* energy = sums + (streamed ? 0 : features);
     auto* coords = reinterpret_cast<int64_t*>(energy + n);
     double* grid = reinterpret_cast<double*>(coords + size_t(2)*n);
     double* next = grid + (diffuse ? cells : 0);
@@ -1757,7 +1942,7 @@ bool run(Workspace& ws, const double* host_p, const double* host_m, const double
     // Each interior boundary ends at a full 128-row tile.
     // With few rows the launch overhead dominates the overlap.
     int uploads = 1;
-    if (!width && particles >= 2048) uploads = tensor ? 4 : 2;
+    if (!streamed && !width && particles >= 2048) uploads = tensor ? 4 : 2;
     auto end_of_group = [&](int group) {
         if (group == uploads) return n;
         constexpr int cuts[] = {4, 7, 11};
@@ -1766,13 +1951,35 @@ bool run(Workspace& ws, const double* host_p, const double* host_m, const double
     };
     int first_upload = end_of_group(1);
     int copied = std::min(particles, first_upload);
-    check(cudaMemcpyAsync(p, host_p, size_t(copied)*d*sizeof(double),
-                          cudaMemcpyHostToDevice, stream));
+    if (streamed) {
+        // Copy M and coordinates first. Each 64-word-aligned slice
+        // overlaps conversion of the following slice on the host.
+        int* host = reinterpret_cast<int*>(ws.staging + key_offset);
+        int* device = reinterpret_cast<int*>(scores);
+        check(cudaMemcpyAsync(m, host_m, metric * sizeof(double), cudaMemcpyHostToDevice, stream));
+        check(cudaMemcpyAsync(coords, host_coords, particles * 2 * sizeof(int64_t),
+                              cudaMemcpyHostToDevice, ws.upload));
+        constexpr int slices = 6;
+        int words = copied * d;
+        int slice = (words + slices * 64 - 1) / (slices * 64) * 64;
+        for (int first = 0; first < words; first += slice) {
+            int length = std::min(slice, words - first);
+            pack_features(host_p + first, host + first, length);
+            check(cudaMemcpyAsync(device + first, host + first, length * sizeof(int),
+                                  cudaMemcpyHostToDevice, stream));
+        }
+        expand_keys<<<(words + 255) / 256, 256, 0, stream>>>(device, p, words);
+    } else {
+        check(cudaMemcpyAsync(p, host_p, size_t(copied) * d * sizeof(double), cudaMemcpyHostToDevice,
+                              stream));
+    }
     if (copied < first_upload) {
         check(cudaMemsetAsync(p + size_t(copied)*d, 0,
                               size_t(first_upload-copied)*d*sizeof(double), stream));
     }
-    check(cudaMemcpyAsync(m, host_m, metric * sizeof(double), cudaMemcpyHostToDevice, stream));
+    if (!streamed) {
+        check(cudaMemcpyAsync(m, host_m, metric * sizeof(double), cudaMemcpyHostToDevice, stream));
+    }
 
     // Use the column-major cuBLAS view of row-major P and M to form Q = P M / sqrt(d).
     const double scale = 1.0 / std::sqrt(double(d));
@@ -1783,12 +1990,12 @@ bool run(Workspace& ws, const double* host_p, const double* host_m, const double
         range_error = reinterpret_cast<int*>(grid + (diffuse ? 2*cells : 0));
         check(cudaMemsetAsync(range_error, 0, sizeof(int), stream));
     }
-    double* extra = fused ? scores + size_t(rows)*n + 16 : nullptr;
+    double* extra = fused && !streamed ? scores + size_t(rows)*n + 16 : nullptr;
     TensorChecks bounds{};
-    // Each block covers 64 queries. For a 64-column panel switch to
-    // cuBLAS beyond a wave and a half on the 80 V100 SMs.
+    // With materialized weights, each block covers 64 queries. For a
+    // 64-column panel switch to cuBLAS beyond 120 blocks on 80 V100 SMs.
     int panel = (d+15)/16*16;
-    bool packed = tensor && d <= 96 && (panel != 64 || n/64 <= 120);
+    bool packed = tensor && !streamed && d <= 96 && (panel != 64 || n/64 <= 120);
     double* padded = nullptr;
     double* partials = nullptr;
     if (packed) {
@@ -1808,7 +2015,7 @@ bool run(Workspace& ws, const double* host_p, const double* host_m, const double
         partials = padded + padding*bounds.stride;
         bounds.partials = partials;
     }
-    if (tensor) {
+    if (tensor && !streamed) {
         // Aligned padding after the weight tile holds the two maxima
         // across all upload groups and the count of rows to repair.
         bounds.state = reinterpret_cast<TensorState*>(scores + size_t(rows)*n);
@@ -1821,10 +2028,10 @@ bool run(Workspace& ws, const double* host_p, const double* host_m, const double
         check(cudaMemsetAsync(bounds.state, 0, sizeof(TensorState), stream));
         check(cudaMemsetAsync(bounds.squares, 0, n*sizeof(double), stream));
     }
-    double* query_scale = tensor ? extra + 3*n : nullptr;
-    double* key_scale = tensor ? query_scale + n : nullptr;
-    auto* query_parts = tensor ? reinterpret_cast<uint2*>(key_scale + n) : nullptr;
-    auto* key_parts = tensor ? query_parts + digit_count : nullptr;
+    double* query_scale = tensor && !streamed ? extra + 3*n : nullptr;
+    double* key_scale = tensor && !streamed ? query_scale + n : nullptr;
+    auto* query_parts = tensor && !streamed ? reinterpret_cast<uint2*>(key_scale + n) : nullptr;
+    auto* key_parts = tensor && !streamed ? query_parts + digit_count : nullptr;
     if (fused) check(cudaMemsetAsync(energy, 0, n*sizeof(double), stream));
     auto project = [&](int offset, int count) {
         const double* part = p + size_t(offset)*d;
@@ -1838,7 +2045,7 @@ bool run(Workspace& ws, const double* host_p, const double* host_m, const double
         } else {
             check(cublasDgemm(ws.blas, CUBLAS_OP_N, CUBLAS_OP_N, d, count, d,
                               &scale, m, d, part, d, &zero, q+size_t(offset)*d, d));
-            if (tensor) {
+            if (tensor && !streamed) {
                 pack_tensor_rows<true><<<count/16, 512, 0, stream>>>(
                     q, query_parts, query_scale, offset, n, d, bounds, range_error);
                 pack_tensor_rows<false><<<count/16, 512, 0, stream>>>(
@@ -1847,7 +2054,23 @@ bool run(Workspace& ws, const double* host_p, const double* host_m, const double
         }
     };
     if (n > 0) project(0, first_upload);
-    if (width) {
+    if (streamed) {
+        bool concentrated =
+            steps * dt >= 3.0 && dt >= 0.02 && repeated_sites(host_coords, particles, w);
+        float gap = concentrated ? 9.95f : 11.55f;
+        check(cudaEventRecord(ws.uploaded, ws.upload));
+        check(cudaStreamWaitEvent(stream, ws.uploaded));
+        auto apply = [&](auto panel_width) {
+            stream_attention<decltype(panel_width)::value>(stream, scores, p, q, energy, particles, n, d,
+                                                        gap, spread, range_error, coords, grid, w);
+        };
+        if (d <= 64)
+            apply(std::integral_constant<int, 64>{});
+        else if (d <= 96)
+            apply(std::integral_constant<int, 96>{});
+        else
+            apply(std::integral_constant<int, 128>{});
+    } else if (width) {
         const double* keys = grouped ? p : scores;
         if (!grouped)
             transpose_features<<<(n+threads-1)/threads, threads, 0, stream>>>(p, scores, n, d, width);
@@ -1971,7 +2194,7 @@ bool run(Workspace& ws, const double* host_p, const double* host_m, const double
         }
     }
 
-    if (diffuse) {
+    if (diffuse && !streamed) {
         if (particles > 0) {
             check(cudaMemcpyAsync(coords, host_coords, size_t(particles)*2*sizeof(int64_t),
                                   cudaMemcpyHostToDevice, ws.upload));
@@ -1979,11 +2202,11 @@ bool run(Workspace& ws, const double* host_p, const double* host_m, const double
         check(cudaEventRecord(ws.uploaded, ws.upload));
         check(cudaStreamWaitEvent(stream, ws.uploaded));
     }
-    if (n > 0) {
+    if (n > 0 && !streamed) {
         deposit<<<particle_blocks, threads, 0, stream>>>(
             sums, coords, energy, diffuse ? grid : nullptr, particles, d, w, bounds, range_error);
     }
-    if (tensor) {
+    if (tensor && !streamed) {
         // Allow at most one eighth of the rows to use individual repair.
         // The list uses one row of the score tile. Up to 129 doubles
         // per block fit in 86 more rows even for 768 particles.
@@ -2012,7 +2235,8 @@ bool run(Workspace& ws, const double* host_p, const double* host_m, const double
     } else {
         auto evolve = [&](const GridPacker* packer) {
             return evolve_bands(ws, host_grid, out, grid, reinterpret_cast<float*>(next),
-                                scores, h, w, steps, dt, bands, use24, pinned, packer);
+                                scores, h, w, steps, dt, bands, use24, pinned, packer, coords,
+                                streamed ? particles : 0);
         };
         bool parallel = use24 && bands > 1 && cells >= 16*features;
         bool success = parallel ? pack_while_running(host_grid, ws.staging, cells, evolve)

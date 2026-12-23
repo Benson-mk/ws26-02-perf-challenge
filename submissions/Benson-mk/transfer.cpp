@@ -116,3 +116,24 @@ void expand_grid(const unsigned char* buffer, double* output, int count, bool us
     for (int i = 0; i < first; ++i) output[i] = unpack_one(buffer+3*i);
     for (int i = end; i < count; ++i) output[i] = unpack_one(buffer+3*i);
 }
+
+// The pinned staging pointer and every slice start are 16-byte aligned.
+// Fence each producer's non-temporal stores before uploading its slice.
+void pack_features(const double* input, int* packed, int count) {
+    int end = count / 16 * 16;
+    #pragma omp parallel num_threads(4)
+    {
+        #pragma omp for schedule(static) nowait
+        for (int i = 0; i < end; i += 16) {
+            for (int k = 0; k < 16; k += 4) {
+                __m256d values = _mm256_loadu_pd(input + i + k);
+                __m256d scaled = _mm256_mul_pd(values, _mm256_set1_pd(feature_scale));
+                _mm_stream_si128(reinterpret_cast<__m128i*>(packed + i + k),
+                                 _mm256_cvtpd_epi32(scaled));
+            }
+        }
+        _mm_sfence();
+    }
+    for (int i = end; i < count; ++i)
+        packed[i] = _mm_cvtsd_si32(_mm_set_sd(input[i] * feature_scale));
+}
