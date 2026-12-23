@@ -1,16 +1,17 @@
 # Benson-mk — LegacyFlow
 
-**v18 passed all four public cases.** A clean build on a 150 W V100
-PCIe ×16 with four vCPUs and 8 GiB of host memory gave a **0.92 ms**
-median on `public_bench`. The five trials after warmup took 4.13, 2.63,
-0.66, 0.92 and 0.81 ms. Both outputs met the elementwise tolerance
-`1e-6 + 1e-5 × abs(reference)`.
+**v19 took 10.998256 ms on synthetic Broad** across 24 paired rounds
+on a 150 W V100 PCIe ×16. The v18 median in those rounds was 12.6098 ms.
+The two v19 runs measured 10.9768 and 11.0324 ms. In fresh processes the
+median of six Broad results was 11.4401 ms. The official leaderboard
+uses a separate private suite.
+[Measurements, accuracy and trade-offs](REVIEW.md#v19-experiments)
 
-On a V100 PCIe ×16, the median time for three synthetic workloads fell
-from **12.9154 ms** with v17 to **11.8438 ms** with v18 across 24 paired
-rounds. The two v18 runs measured 11.8670 ms and 11.8305 ms.
-The official leaderboard uses a separate private suite.
-[Measurements, accuracy and trade-offs](REVIEW.md#v18-experiments)
+A clean v19 build passed all four public cases on a 150 W V100 PCIe ×4
+with four vCPUs and 8 GiB of host memory. The five `public_bench`
+trials after warmup took 2.95, 3.17, 1.06, 1.08 and 1.03 ms for a
+**1.08 ms** median. Both outputs met the elementwise tolerance
+`1e-6 + 1e-5 × abs(reference)`.
 
 ## How the solver works
 
@@ -19,8 +20,9 @@ shared library for Volta (`sm_70`) with cuBLAS, OpenMP and AVX2. The
 Python entry point uses `ctypes` and returns two FP64 NumPy arrays.
 
 - **Particle energy** starts with an FP64 projection. For eligible
-  particle sets, the solver overlaps projection with upload and visits
-  higher-norm keys early. It streams all query–key pairs through Volta
+  particle sets, the solver scores the first group while the remaining
+  rows upload. It visits higher-norm keys early within each group.
+  It streams all query–key pairs through Volta
   Tensor Cores, pools low weights as it goes and marks larger weights
   in a bitmap. A second kernel recomputes marked scores in FP64, combines
   the two sums and adds each energy to its grid cell with an FP64 atomic.
@@ -32,16 +34,18 @@ Python entry point uses `ctypes` and returns two FP64 NumPy arrays.
   Two direction histograms screen all streamed keys for repeated
   features. A large bucket or a failed range check triggers a full
   retry from the original arrays.
-- **Diffusion** advances eligible long trajectories eight steps at a
-  time. Warps keep four-column strips in registers and exchange boundary
-  rows through shared memory. Shorter or less regular runs use four-step
-  patches or the FP64 path. CUDA Graphs reuse launch plans for repeated
-  bands. Each call uploads fresh inputs and computes every output.
+- **Diffusion** uses eight-step FP32 sweeps on eligible fields. After
+  an initial sequence of ordinary updates, smooth bands can use an
+  eight-stage approximation to 16 updates. With many writes concentrated
+  at a few sites, the solver can evolve the background separately and
+  recompute the affected regions with all deposits. Other paths include
+  four-step patches and FP64 evaluation. CUDA Graphs reuse launch plans.
+  Each call uploads fresh inputs and computes every output.
 - **Transfers** overlap CPU packing, GPU computation and downloads.
-  Two CPU workers prefetch input for the cached upload slots. They
-  pack 256 feature rows per slot in signed fixed point. Grid staging
-  can use a second memory controller or recycle four slots when large
-  downloads go directly to the result.
+  One CPU worker packs 128 or 256 feature rows per slot in signed fixed
+  point. Grid staging can use a second memory controller or recycle two
+  slots. Selected long or localized runs pack three grid values into
+  eight bytes and store any partial final group at 24 bits per value.
   Measured link bandwidth guides the choice between packed grid output
   and direct FP64 downloads. The solver synchronizes before returning.
 

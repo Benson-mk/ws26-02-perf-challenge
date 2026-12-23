@@ -1,13 +1,128 @@
 # LegacyFlow performance review
 
-**v18 is the current submission.** I compared it with v17 (`72567a7`)
+**v19 is the current submission.** I compared it with v18 (`6bcf2c9`)
 using fresh inputs, including transfers and synchronization in each call.
 
+[v19 experiments](#v19-experiments) ·
 [v18 experiments](#v18-experiments) · [v17 experiments](#v17-experiments) ·
 [v16 experiments](#v16-experiments) ·
 [v15 experiments](#v15-experiments) ·
 [v14 experiments](#v14-experiments) · [v13 measurements](#matched-measurements) ·
 [Public timing variability](#public-timing-variability) · [v12 implementation](#v12-implementation-details)
+
+## v19 experiments
+
+### Three-workload checkpoint
+
+On one 150 W Tesla V100 PCIe ×16, with four vCPUs on memory node 0
+and 8 GiB of host memory, I ran two comparisons in opposite initial
+orders. Each warmed all three workloads, then rotated v18, an intermediate
+build and v19 for 12 rounds over three seeds. Every solver took each
+position four times per run. Each entry below is a median of 24
+three-call totals. All warmup and timed outputs passed.
+
+| Synthetic suite | v18 | v19 | Time saved | Faster rounds |
+| --- | ---: | ---: | ---: | ---: |
+| Broad | 12.6098 ms | 10.998256 ms | 12.78% | 24/24 |
+| Irregular | 14.7278 ms | 12.6989 ms | 13.78% | 23/24 |
+| Earlier Primary | 10.4731 ms | 9.2928 ms | 11.27% | 24/24 |
+
+The Broad run medians were 10.9768 and 11.0324 ms. Twelve of the 24
+totals were below 11 ms. The two central totals were 10.987566 and
+11.008946 ms. Their mean cleared the checkpoint by 1.744 microseconds.
+The medians when v19 ran first, second and third were 11.3705, 10.9494
+and 10.9646 ms. These measurements are sensitive to solver order.
+
+With one solver per fresh Python process and Slurm placement on ×16,
+each process ran one warmup and three trials with new inputs. The
+median of six Broad process medians fell from 12.0474 to 11.4401 ms.
+The v19 medians ranged from 10.834 to 12.172 ms. Across two processes
+per solver on each additional suite, Irregular fell from 14.0629 to
+13.0363 ms, Stretch from 16.0662 to 15.4489 and Varied from 13.2747
+to 11.8349. Individual fields could slow down. The Stretch field
+increased from 5.897 to 6.103 ms and the Irregular slab from 5.173 to
+5.260 ms. The official judge uses a separate private suite.
+
+### Attention and data movement
+
+- One CPU worker prefetches input while the caller submits copies.
+  Four reusable feature slots carry 128 rows for widths over 96 and
+  256 otherwise. Two grid slots hold 49,152 cells each. Smaller slots
+  reduce cache pressure and require more copy calls and completion
+  events. Host unrolling and 256-bit vector preference favor the tested
+  CPU. A fourth idle output buffer helps with changing shapes at the
+  cost of retaining memory within the 256 MiB native output limit.
+- For eligible streamed inputs, the first two blocks per 128 queries
+  start scoring before the second projection finishes. Sorting keys
+  separately within each range gets high scores into the running peak
+  early. Two partial vectors and completion events allow overlap and
+  change summation order. The score kernel uses the preceding tile's
+  peak to select entries. It can mark extra keys before seeing a
+  larger peak. Using each lane's local weights before the exchanged
+  weights also changes the order of the light sum.
+- The refinement margin depends on score spread and on whether every
+  occupied site receives at least 64 particles. Tighter margins save
+  high-precision work and give the light sum more influence on the
+  result. Rows with weak peaks or over 4,096 selected entries use all
+  keys. Wider panels read one key batch ahead and use extra registers.
+  The selected pass computes dot products and pooled sums in FP64,
+  reduces each exponent in FP64, and uses the hardware FP32 base-two
+  exponential for the fractional part. The exponential and the light
+  sum both contribute rounding error.
+- With direct downloads and recycled slots, eligible long sweeps
+  and localized fields at total time 6.4 through 10.56 use 128 bytes
+  per 48 inputs, saving one ninth of the usual 24-bit upload. Two
+  21-bit values and one 22-bit value share each 64-bit word. The
+  common scale is 682,000, doubled for the third value. This increases
+  input rounding and lowers the range to about ±1.5375. A value
+  outside the range can force a full FP64 retry. A partial final
+  group keeps the ordinary three-byte encoding.
+
+### Diffusion and repeated sites
+
+For eligible 96–192 step runs with `dt` from 0.04 through 0.055,
+the solver first takes at least 64 ordinary steps. It checks each band
+again on every graph replay. If all magnitudes are at most 10.5 and
+all five-point Laplacian magnitudes at most 15, eight fitted stages
+approximate each group of 16 updates. Other bands take two ordinary
+eight-step sweeps. Both routes end in the same buffer. This saves
+stencil work on smooth bands and adds a scan, temporary storage,
+registers and graph nodes. The fit introduces approximation error.
+Using six bands on a fast link can start downloads earlier but adds
+halo work. A block-count estimate switches crowded grids to four.
+
+With at most 16 densely occupied sites, a bounded background and
+enough space, the solver can evolve the background while finishing
+attention. A separate fit for this field starts after at least 24
+ordinary steps. Each site gets a 96 × 112 region that includes all
+nearby deposits and uses ordinary FP32 sweeps. The host overlays
+the central 48 × 48 values. Overlapping regions include the same
+deposits and the last copy wins. This requires extra workspace,
+an additional transfer and host copies. Truncating the influence
+of distant deposits introduces a spatial error.
+
+For the ordinary recurrence, an exponential weight on distance gives
+a check on the 24-cell overlap. At total time `t`, use
+`a = asinh(24 / (0.4 t))`. The bound over four directions is
+`8 (2^20 + 4) exp(t (0.05 + 0.4 (cosh(a) - 1)) - 24 a)`,
+or about 4.23 × 10⁻⁹ at `t = 12`. It uses the upper reaction derivative
+0.05, a nonnegative neighbor update and the deposit magnitude guard.
+The fitted stages and floating-point errors require separate numerical
+checks against the original recurrence.
+
+### Verification
+
+The seven measured build inputs passed all four public cases and
+10,015 checked calls across V100 PCIe and SXM2 runs. That count includes
+warmups, repeats and the screening run. The largest error used 81.20%
+of the elementwise tolerance. Checks covered 3,240 stress calls, 848
+terrain and cluster inputs, five comparisons to the NumPy reference,
+all 48 packed tail lengths, changing coordinates, wrapping, retries,
+reduced OpenMP teams and views retained across later calls.
+
+I replaced the graph instantiation call with a memory error in one
+build and the host registration call in another. Each passed another
+129 calls, including graph cycling and worker lifetime checks.
 
 ## v18 experiments
 

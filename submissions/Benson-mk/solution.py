@@ -21,9 +21,9 @@ _release.argtypes = [ct.c_void_p, ct.c_size_t]
 _release.restype = None
 
 
-# Retain at most three released buffers. Views keep their ctypes owner alive.
+# Retain at most four released buffers. Views keep their ctypes owner alive.
 # The native allocator caps all pinned output storage at 256 MiB.
-_free_buffers = deque(maxlen=3)
+_free_buffers = deque(maxlen=4)
 
 
 def _empty_grid(grid):

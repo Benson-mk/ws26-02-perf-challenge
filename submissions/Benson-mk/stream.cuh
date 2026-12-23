@@ -1,7 +1,7 @@
 #pragma once
 
 // Streamed attention implementation included by kernel.cu after the
-// common warp reductions, bounded_exp and Volta TensorTile primitives.
+// common warp reductions and Volta TensorTile primitives.
 
 // Estimate squared scores and the effective rank of the key distribution.
 // The streamed tail relies on many independent contributions. Coherent
@@ -58,7 +58,7 @@ bool mixed_background(const double* grid, size_t cells) {
 // even when the global mean looks safe. Check a 5 by 6 neighborhood
 // per particle once all bands of the fresh input have been uploaded.
 __global__ void check_background(const float* grid, const int64_t* coords, int count,
-                                 int h, int w, bool use24, int* invalid) {
+                                 int h, int w, bool use24, int triplets, int* invalid) {
     int i = (blockIdx.x * blockDim.x + threadIdx.x) / warp;
     if (i >= count) return;
     int lane = threadIdx.x % warp;
@@ -72,9 +72,7 @@ __global__ void check_background(const float* grid, const int64_t* coords, int c
         if (x >= w) x -= w;
         int cell = y * w + x;
         if (use24) {
-            auto* bytes = reinterpret_cast<const unsigned char*>(grid) + 3 * cell;
-            int bits = bytes[0] | (bytes[1] << 8) | (bytes[2] << 16);
-            value = float((bits ^ 0x800000) - 0x800000) / input_scale;
+            value = float(read_grid(reinterpret_cast<const unsigned char*>(grid), cell, triplets));
         } else {
             value = grid[cell];
         }
@@ -85,8 +83,14 @@ __global__ void check_background(const float* grid, const int64_t* coords, int c
 
 // Use the smaller refinement margin only when every occupied site
 // aggregates many energies. A sample can miss isolated particles.
-bool repeated_sites(const int64_t* coords, int particles, int width) {
-    constexpr int capacity = 32;
+struct HotRegions {
+    static constexpr int limit = 16;
+    int cells[limit];
+    int count;
+};
+
+bool repeated_sites(const int64_t* coords, int particles, int width, HotRegions& sites) {
+    constexpr int capacity = 2 * HotRegions::limit;
     int cells[capacity] = {};
     int counts[capacity] = {};
     int occupied = 0;
@@ -95,13 +99,15 @@ bool repeated_sites(const int64_t* coords, int particles, int width) {
         unsigned slot = (unsigned(position) * 2654435761u) >> 27;
         while (counts[slot] && cells[slot] != position) slot = (slot + 1) % capacity;
         if (!counts[slot]) {
-            if (++occupied > capacity / 2) return false;
+            if (++occupied > HotRegions::limit) return false;
+            sites.cells[occupied - 1] = position;
             cells[slot] = position;
         }
         ++counts[slot];
     }
     for (int count : counts)
         if (count && count < 64) return false;
+    sites.count = occupied;
     return true;
 }
 
@@ -143,12 +149,17 @@ constexpr unsigned direction_limit = 16;
 // Each warp handles 16 queries and streams 32 keys at a time. Every key
 // contributes to the Tensor Core tail or the FP64 sum. One bit per
 // pair records which keys need refinement in the second pass.
+constexpr int v100_sms = 80;
+constexpr float pilot_ratio = 3.35f / 2.95f;
+
 struct PairData {
     bool concentrated;
     float* norms;  // Reused for the first segment's peak after sorting.
     float* secondary;
     float2* extra_stats;
+    unsigned* directions;
     int tiles_per_block;
+    int prefix;  // Rows ready for attention while the remaining features upload.
     uint4* query;
     uint4* key;
     float* bias;
@@ -176,9 +187,9 @@ __device__ __forceinline__ int stripe(int row, int vector) { return row ^ ((vect
 
 template<int dim>
 __global__ void prepare_pairs(const double* __restrict__ p, const double* __restrict__ q, PairData data,
-                              int length, int d, float spread, int* invalid) {
+                              int length, int d, float spread, int* invalid, int begin) {
     int lane = threadIdx.x % warp;
-    int row = (blockIdx.x * blockDim.x + threadIdx.x) / warp;
+    int row = begin + (blockIdx.x * blockDim.x + threadIdx.x) / warp;
     constexpr int vectors = dim / 8;
     // Rank complete batches by decreasing key norm, breaking ties by
     // row number. Interleave batches so that large scores raise the
@@ -196,7 +207,15 @@ __global__ void prepare_pairs(const double* __restrict__ p, const double* __rest
             unsigned mask = __ballot_sync(0xffffffff, other > own || (other == own && pos < row));
             earlier += __popc(mask);
         }
-        sorted = earlier * (length / batch) + row / batch;
+        // The two early blocks need disjoint ranges of immediately
+        // usable keys. Interleave each half of the prefix separately.
+        int from = data.prefix, stop = length;
+        if (row < data.prefix) {
+            int half = data.prefix / 2;
+            from = row < half ? 0 : half;
+            stop = from + half;
+        }
+        sorted = from + earlier * ((stop - from) / batch) + (row - from) / batch;
     }
     float q2 = 0.f;
     float p2 = 0.f;
@@ -216,7 +235,7 @@ __global__ void prepare_pairs(const double* __restrict__ p, const double* __rest
                 if (which) {
                     q2 += a * a + b * b;
                     max_query = fmaxf(max_query, fmaxf(fabsf(a), fabsf(b)));
-                    constexpr float alpha = 0.12500000f;
+                    constexpr float alpha = .125f;
                     constexpr float conversion = 0x1.715476p+0f / (1.f + alpha * alpha);
                     a *= conversion;
                     b *= conversion;
@@ -235,8 +254,8 @@ __global__ void prepare_pairs(const double* __restrict__ p, const double* __rest
                 // With h the nearest half and r=x-h, use (h, alpha*x+r/alpha).
                 // Taking the dot product cancels both linear errors, leaving
                 // a product of residuals plus second-component rounding.
-                constexpr float scale = 0.12500000f;
-                constexpr float inverse = 8.00000000f;
+                constexpr float scale = .125f;
+                constexpr float inverse = 8.f;
                 remainder[pair] = half_pair(scale * a + inverse * (a - approx.x),
                                             scale * b + inverse * (b - approx.y));
             }
@@ -263,7 +282,7 @@ __global__ void prepare_pairs(const double* __restrict__ p, const double* __rest
         constexpr float log2e = 0x1.715476p+0f;
         data.bias[row] = fminf(37.f, 2.95f * log2e * spread * sqrtf(q2));
         if (row < length) {
-            auto* directions = reinterpret_cast<unsigned*>(data.secondary);
+            auto* directions = data.directions;
             auto* histogram = directions + length;
             unsigned signs = directions[row];
             unsigned lo = signs & (direction_bins - 1);
@@ -321,19 +340,31 @@ __device__ __forceinline__ void stream_range(PairData data, int particles, int n
     int first_key = (lane & 2) + (lane & 8);
     float base[2] = {data.bias[first_row], data.bias[first_row + 2]};
     float peak[2] = {-1.e30f, -1.e30f};
+    bool combine = data.prefix && row_start < data.prefix && first == data.prefix;
+    if (combine) {
+        #pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            int row = first_row + 2 * i;
+            peak[i] = fmaxf(data.norms[row], data.extra_stats[row].x);
+        }
+    }
     // Avoid selecting the whole first tile before seeing a high score.
     // Mark rows whose measured peak falls well below this estimate
     // for dense refinement. All cutoffs here are in base-two log space.
-    constexpr float ratio = 3.25f / 2.95f;
-    float pilot[2] = {base[0] * ratio, base[1] * ratio};
+    float pilot[2] = {base[0] * pilot_ratio, base[1] * pilot_ratio};
     // Narrower score distributions leave more keys near the cutoff.
     // Increase the FP64 margin as the spread shrinks. Sites known to
     // receive many particles can use the smaller fixed margin.
-    float margin[2];
+    // On shorter panels retain one upper bound per query instead of
+    // computing the maximum pilot adjustment for every 32 keys.
+    float margin[2], ceiling[2];
     #pragma unroll
     for (int i = 0; i < 2; ++i) {
         float adjusted = gap - base[i] * (1.5f / 2.95f);
-        margin[i] = data.concentrated ? 9.95f : fmaxf(11.55f, fminf(15.75f, adjusted));
+        if constexpr (dim <= 96)
+            ceiling[i] = pilot[i] + (data.concentrated ? 0.f : base[i] * (0.2f / 2.95f));
+        float repeated = 9.45f - fminf(1.f, fmaxf(0.f, (base[i] - 12.f) * .25f));
+        margin[i] = data.concentrated ? repeated : fmaxf(11.2f, fminf(15.4f, adjusted - .35f));
     }
     constexpr int keep = prefetch ? vectors : 4;
     uint4 residual[keep];
@@ -392,7 +423,19 @@ __device__ __forceinline__ void stream_range(PairData data, int particles, int n
         unsigned selected[2] = {};
         #pragma unroll
         for (int i = 0; i < 2; ++i) {
+            // Use the peak through the previous tile so refinement
+            // can start without waiting for this tile's reduction.
+            float floor = pilot[i];
+            if constexpr (dim <= 96) {
+                floor = fminf(ceiling[i], fmaxf(pilot[i], peak[i] + 1.35f));
+            } else if (!data.concentrated) {
+                // Raise the estimate only as the measured peak approaches it.
+                float headroom = fmaxf(0.f, peak[i] - floor + 1.35f);
+                floor += fminf(base[i] * (0.2f / 2.95f), headroom);
+            }
+            float cutoff = fminf(base[i], fmaxf(peak[i], floor) - margin[i]);
             float best = peak[i];
+            float subtotal = 0.f;
             #pragma unroll
             for (int tile = 0; tile < 2; ++tile) {
                 #pragma unroll
@@ -401,32 +444,21 @@ __device__ __forceinline__ void stream_range(PairData data, int particles, int n
                     float value = dot[tile].value[idx];
                     int key = start + first_key + tile * 16 + (k & 1) + 2 * (k & 2);
                     if (partial && key >= particles) value = -1.e30f;
-                    dot[tile].value[idx] = value;
+                    bool choose = value >= cutoff;
+                    selected[i] |= unsigned(choose) << (tile * 16 + (k & 1) + 2 * (k & 2));
+                    float weight;
+                    // The cutoff caps light weights at 2^15. Suppress
+                    // selected entries before the exponential.
+                    float exponent = choose ? -1.e30f : value + (15.f - base[i]);
+                    asm("ex2.approx.ftz.f32 %0,%1;" : "=f"(weight) : "f"(exponent));
                     best = fmaxf(best, value);
+                    subtotal += weight;
+                    dot[tile].value[idx] = weight;
                 }
             }
             best = fmaxf(best, __shfl_xor_sync(0xffffffff, best, 2));
             best = fmaxf(best, __shfl_xor_sync(0xffffffff, best, 8));
             peak[i] = best;
-            // After the shift by 15-base, every retained light weight
-            // is below 2^15. Larger weights are recomputed from scratch.
-            float cutoff = fminf(base[i], fmaxf(best, pilot[i]) - margin[i]);
-            float subtotal = 0.f;
-            #pragma unroll
-            for (int tile = 0; tile < 2; ++tile) {
-                #pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    int idx = 2 * i + (k & 1) + 2 * (k & 2);
-                    float score = dot[tile].value[idx];
-                    bool choose = score >= cutoff;
-                    selected[i] |= unsigned(choose) << (tile * 16 + (k & 1) + 2 * (k & 2));
-                    float weight;
-                    asm("ex2.approx.ftz.f32 %0,%1;" : "=f"(weight) : "f"(score + (15.f - base[i])));
-                    if (choose) weight = 0.f;
-                    subtotal += weight;
-                    dot[tile].value[idx] = weight;
-                }
-            }
             total[i] += subtotal;
         }
         // Merge each query's selection bits from the four participating lanes.
@@ -449,11 +481,13 @@ __device__ __forceinline__ void stream_range(PairData data, int particles, int n
                 uint2 own = pair[k % 2];
                 uint2 other = make_uint2(__shfl_xor_sync(0xffffffff, own.x, 8),
                                          __shfl_xor_sync(0xffffffff, own.y, 8));
-                uint2 weight = ((lane & 8) == (k / 2) * 8) ? own : other;
+                // Consume each lane's local eight keys first, then the
+                // exchanged ones. The same bit permutes the matching values.
+                uint2 weight = k < 2 ? own : other;
                 #pragma unroll
                 for (int f = 0; f < dim / 16; ++f) {
                     int vector = 2 * f + ((lane & 8) >> 3);
-                    int row = tile * 16 + k * 4 + (lane & 3);
+                    int row = tile * 16 + ((k * 4) ^ (lane & 8)) + (lane & 3);
                     int idx = vector * 32 + stripe(row, vector);
                     uint2 values = reinterpret_cast<const uint2*>(keys)[2 * idx + upper / 4];
                     mix_values(output[f], weight, values);
@@ -478,6 +512,11 @@ __device__ __forceinline__ void stream_range(PairData data, int particles, int n
         sum += __shfl_xor_sync(0xffffffff, sum, 8);
         if (!(lane & 10)) {
             if (first) {
+                if (combine) {
+                    float2 previous = data.extra_stats[row];
+                    peak[i] = fmaxf(peak[i], previous.x);
+                    sum += previous.y;
+                }
                 data.extra_stats[row] = make_float2(peak[i], sum);
             } else {
                 data.norms[row] = peak[i];
@@ -491,7 +530,14 @@ __device__ __forceinline__ void stream_range(PairData data, int particles, int n
             for (int j = 0; j < 2; ++j) {
                 int index = row * dim + f * 16 + first_key + 4 * j;
                 float* p = output[f].value + 2 * i + 4 * j;
-                *reinterpret_cast<float2*>((first ? data.secondary : data.tail) + index) = make_float2(p[0], p[1]);
+                auto* address = reinterpret_cast<float2*>((first ? data.secondary : data.tail) + index);
+                float2 pair = make_float2(p[0], p[1]);
+                if (combine) {
+                    float2 old = *address;
+                    pair.x += old.x;
+                    pair.y += old.y;
+                }
+                *address = pair;
             }
         }
     }
@@ -518,13 +564,49 @@ void stream_pairs(PairData data, int particles, int n, float gap, int* invalid) 
     }
 }
 
+// Two blocks per 128 queries each score half the available keys.
+// In the second launch the early blocks finish their own keys and
+// take the first quarter of a later group's keys to balance the work.
+// Since prefix >= n/2, each later group has exactly one such partner.
+template<int dim, bool partial, bool first_pass>
+__global__ __launch_bounds__(256, 1)
+void square_pairs(PairData data, int particles, int n, float gap, int* invalid) {
+    int index = blockIdx.x;
+    int half = data.prefix / 2;
+    if constexpr (first_pass) {
+        int begin = index % 2 * half;
+        stream_range<dim, 8, partial, true>(data, particles, n, gap, invalid,
+                                             index / 2, begin, begin + half);
+    } else {
+        int paired = data.prefix / 128;
+        int first = index < paired ? data.prefix : half;
+        int end = n;
+        int passes = index + paired < n / 128 ? 2 : 1;
+        #pragma unroll 1
+        for (int pass = 0; pass < passes; ++pass) {
+            stream_range<dim, 8, partial, true>(data, particles, n, gap, invalid, index, first, end);
+            __syncthreads();
+            index += paired;
+            first = 0;
+            end = half;
+        }
+    }
+}
+
+template<int dim>
+void first_square(cudaStream_t stream, PairData data, int particles, int n, int* invalid) {
+    float gap = 23.f + .5f * log2f(float(n) / 8192.f);
+    square_pairs<dim, false, true><<<data.prefix / 64, 256, 0, stream>>>(data, particles, n, gap, invalid);
+}
+
 // One block compacts one row's bitmap. Groups of 8 or 16 lanes
 // reevaluate the selected dot products and pool in FP64, using the
 // fixed-point features. A weak peak or list overflow selects all keys.
 template<int dim, int warps>
-__global__ void finish_pairs(const int* __restrict__ p, const double* __restrict__ q,
-                             double* __restrict__ energy, PairData data, int n, int d, int particles,
-                             int* invalid) {
+__global__ __launch_bounds__(32 * warps, dim == 128 ? 7 : (warps == 4 ? 8 : 4))
+void finish_pairs(const int* __restrict__ p, const double* __restrict__ q,
+                  double* __restrict__ energy, PairData data, int n, int d, int particles,
+                  int* invalid) {
     constexpr int lanes = dim == 64 ? 8 : 16;
     constexpr int pack = dim % (lanes * 4) == 0 ? 4 : 2;
     constexpr int width = dim / lanes;
@@ -538,7 +620,7 @@ __global__ void finish_pairs(const int* __restrict__ p, const double* __restrict
         int f = pack * (lane % lanes + lanes * (j / pack)) + j % pack;
         // Keep keys as integers for the inner loop. Scale the query once
         // and scale each partial pooled sum at the end of the block.
-        query[j] = f < d ? q[row * d + f] / feature_scale : 0.;
+        query[j] = f < d ? q[row * d + f] * (dim > 64 ? 0x1.71547652b82fep-28 : 0x1p-28) : 0.;
     }
     const unsigned* bitmap = data.bitmap + (row / 4) * (n / 32 * 4) + row % 4;
     constexpr int limit = 4096;
@@ -559,22 +641,21 @@ __global__ void finish_pairs(const int* __restrict__ p, const double* __restrict
     __syncthreads();
     // A dense row can skip the list and pool all keys directly.
     int tiles = n / 32;
-    // Split launches always cover 128 queries per block. A block
-    // processes at least one full row of tiles, so a query belongs to
-    // at most two blocks and only the second writes to secondary.
+    // Every prefix launch leaves two accumulators per row. With the
+    // linear schedule, a second block contributes only across a tile cut.
     int first_tile = row / 128 * tiles;
-    bool split = data.tiles_per_block &&
-                 first_tile / data.tiles_per_block != (first_tile + tiles - 1) / data.tiles_per_block;
-    float2 stats = split ? data.extra_stats[row] : make_float2(-1.e30f,0.f);
-    float pilot = data.bias[row]*(3.25f/2.95f);
-    bool dense = count > limit || fmaxf(data.norms[row],stats.x) < pilot-1.5f;
+    bool split = data.prefix || (data.tiles_per_block &&
+                 first_tile / data.tiles_per_block != (first_tile + tiles - 1) / data.tiles_per_block);
+    float2 stats = split ? data.extra_stats[row] : make_float2(-1.e30f, 0.f);
+    float pilot = data.bias[row] * pilot_ratio;
+    bool dense = count > limit || fmaxf(data.norms[row], stats.x) < pilot - 2.1f;
     unsigned work = dense ? particles : count;
     double mass = 0.;
-    #pragma unroll 2
-    for (int batch = group * parallel; batch < work; batch += warps * parallel) {
+    // For longer key vectors, overlap the next loads with this dot.
+    // Inactive lanes read the valid first key and get zero weight.
+    auto load_keys = [&](int batch, int (&key)[width]) {
         int i = batch + lane / lanes;
         int col = i < work ? (dense ? i : int(selected[i])) : 0;
-        int key[width];
         #pragma unroll
         for (int j = 0; j < width; j += pack) {
             const int* source = p + col * dim + pack * (lane % lanes) + lanes * j;
@@ -590,14 +671,51 @@ __global__ void finish_pairs(const int* __restrict__ p, const double* __restrict
                 key[j + 1] = value.y;
             }
         }
+    };
+    int ahead[width];
+    if constexpr (dim > 64) load_keys(group * parallel, ahead);
+    constexpr int batches = dim == 64 ? 2 : 1;
+    #pragma unroll batches
+    for (int batch = group * parallel; batch < work; batch += warps * parallel) {
+        int i = batch + lane / lanes;
+        int key[width];
+        if constexpr (dim > 64) {
+            #pragma unroll
+            for (int j = 0; j < width; ++j) key[j] = ahead[j];
+            load_keys(batch + warps * parallel, ahead);
+        } else {
+            load_keys(batch, key);
+        }
         double score = 0.;
         #pragma unroll
         for (int j = 0; j < width; ++j) score += query[j] * key[j];
         #pragma unroll
         for (int k = lanes / 2; k > 0; k >>= 1) score += __shfl_xor_sync(0xffffffff, score, k);
-        // Scores above 86 in log2 units request a retry. The lower
-        // clamp bounds the exponential on negligible negative terms.
-        double weight = bounded_exp(fmin(fmax(score, -61.), 61.));
+        double weight;
+        if constexpr (dim > 64) {
+            // The wide paths multiply the query by log2(e) once.
+            // Separate the nearest integer and add it to the binary32
+            // exponent. The fractional result is always near one.
+            double whole = score + 0x1.8p52;
+            int shift = __double2loint(whole);
+            float frac = float(score - (whole - 0x1.8p52));
+            float power;
+            asm("ex2.approx.ftz.f32 %0,%1;" : "=f"(power) : "f"(frac));
+            unsigned delta = unsigned(max(-90, min(90, shift))) << 23;
+            weight = __uint_as_float(__float_as_uint(power) + delta);
+        } else {
+            // Scores above 86 in log2 units request a retry. The lower
+            // clamp bounds the exponential on negligible negative terms.
+            // Reduce in FP64 so only the fraction in [-0.5, 0.5] is
+            // rounded to float for the hardware base-two exponential.
+            double z = fmin(fmax(score, -61.), 61.) * 0x1.71547652b82fep+0;
+            double whole = z + 0x1.8p52;
+            float frac = float(z - (whole - 0x1.8p52));
+            double factor = __hiloint2double((1023 + __double2loint(whole)) << 20, 0);
+            float power;
+            asm("ex2.approx.ftz.f32 %0,%1;" : "=f"(power) : "f"(frac));
+            weight = factor * double(power);
+        }
         if (i >= work) weight = 0.;
         mass += weight;
         #pragma unroll
@@ -654,20 +772,11 @@ __global__ void finish_pairs(const int* __restrict__ p, const double* __restrict
     }
 }
 
-template<int dim>
-void stream_attention(cudaStream_t stream, double* scratch, const double* p, const double* q,
-                      double* energy, int particles, int n, int d, bool concentrated, float spread,
-                      int* invalid, const int64_t* coords, double* deposits, int width) {
-    // The feature upload occupies the first n*dim words. Preparation
-    // repacks partial feature rows with zero padding once p is ready.
+// The first preparation can reorder a key anywhere within the final panel.
+// Carry the original uploads in the space reserved for the later light sum.
+PairData pair_storage(double* scratch, int n, int dim) {
     PairData data{};
-    data.concentrated = concentrated;
-    float gap = 23.f + .5f * log2f(float(n) / 8192.f);
-    data.coords = coords;
-    data.deposits = deposits;
-    data.width = width;
-    int* packed_keys = reinterpret_cast<int*>(scratch);
-    data.values = packed_keys;
+    data.values = reinterpret_cast<int*>(scratch);
     data.query = reinterpret_cast<uint4*>(scratch + n * dim / 2);
     data.key = data.query + n * dim / 4;
     data.bias = reinterpret_cast<float*>(data.key + n * dim / 4);
@@ -675,21 +784,32 @@ void stream_attention(cudaStream_t stream, double* scratch, const double* p, con
     data.tail = data.mass + n;
     data.bitmap = reinterpret_cast<unsigned*>(data.tail + n * dim);
     data.norms = reinterpret_cast<float*>(data.bitmap + n*n/32);
-    // During preparation the second partial vector has room for a
-    // direction per particle and two frequency tables. The stream
-    // finishes both tables before reusing this space for split queries.
     data.secondary = data.norms + n;
-    check(cudaMemsetAsync(data.secondary + particles, 0, 2 * direction_bins * sizeof(unsigned), stream));
-    prepare_pairs<dim><<<n / 8, 256, 0, stream>>>(p, q, data, particles, d, spread, invalid);
     data.extra_stats = reinterpret_cast<float2*>(data.secondary + n * dim);
+    // Keep the direction tables live while the prefix writes partials.
+    data.directions = reinterpret_cast<unsigned*>(data.extra_stats + n);
+    return data;
+}
+
+template<int dim>
+void stream_attention(cudaStream_t stream, PairData& data, int particles, int n,
+                      int* invalid, const int64_t* coords, double* deposits, int width) {
+    float gap = 23.f + .5f * log2f(float(n) / 8192.f);
+    data.coords = coords;
+    data.deposits = deposits;
+    data.width = width;
     // Each 8-warp block covers 128 queries. Above one full V100
     // wave, give every SM about the same number of 32-key tiles.
     data.tiles_per_block = 0;
-    constexpr int sm_count = 80;
-    if (n > sm_count * 128 && dim > 64) {
+    if (data.prefix) {
+        if (particles == n)
+            square_pairs<dim, false, false><<<n / 128, 256, 0, stream>>>(data, particles, n, gap, invalid);
+        else
+            square_pairs<dim, true, false><<<n / 128, 256, 0, stream>>>(data, particles, n, gap, invalid);
+    } else if (n > v100_sms * 128 && dim > 64) {
         int tiles = n / 32;
         int all = tiles * (n/128);
-        data.tiles_per_block = (all + sm_count - 1) / sm_count;
+        data.tiles_per_block = (all + v100_sms - 1) / v100_sms;
         int blocks = (all + data.tiles_per_block - 1) / data.tiles_per_block;
         if (particles == n)
             stream_pairs<dim, 8, false, true, true>
@@ -711,14 +831,11 @@ void stream_attention(cudaStream_t stream, double* scratch, const double* p, con
         };
         constexpr std::integral_constant<int, 4> four{};
         constexpr std::integral_constant<int, 8> eight{};
-        if (n > sm_count * 128 && n <= sm_count * 192)
+        if (n > v100_sms * 128 && n <= v100_sms * 192)
             launch(four, std::false_type{});
-        else if (dim == 96 || n <= sm_count * 64)
+        else if (dim == 96 || n <= v100_sms * 64)
             launch(four, std::true_type{});
         else
             launch(eight, std::true_type{});
     }
-    constexpr int count = dim == 96 ? 8 : 4;
-    finish_pairs<dim, count>
-        <<<particles, 32 * count, 0, stream>>>(packed_keys, q, energy, data, n, d, particles, invalid);
 }
